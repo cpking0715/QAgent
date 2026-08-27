@@ -203,7 +203,7 @@ TESTCASE_QUALITY_GUIDE = """
    - 识别/路由/模板类：覆盖规则表中的关键组合，非只测 happy path
 
 5. **模块与数量**
-   - 按功能模块分组；ID 格式 TC-<模块缩写>-<序号>，模块如 OCR/UP/TMPL/API/EXP
+   - 按功能模块分组；ID 格式 TC-<模块缩写>-<序号>，模块缩写取功能英文缩写大写（如 REG、LOGIN、API）
    - {case_count_rule}
 
 6. **preconditions**
@@ -260,10 +260,11 @@ def build_risk_prompt(
     high_min = int(
         load_schema(config.schema_path).risk_zones.get("HIGH", {}).get("min_score", 10)
     )
+    # 需求清单对风险分析只需概览；截断风格与 sliced 预算（_bounded）一致
     user = f"""请生成完整的 risk.md。
 
 --- test-requirements.md ---
-{test_requirements_text[:5000]}
+{_bounded(test_requirements_text, 5000)}
 
 --- test-plan.md ---
 {test_plan_text}

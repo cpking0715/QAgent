@@ -37,7 +37,7 @@ Task Progress:
 - [ ] Step 0.5: 范围不清时先对话确认，写入 input/测试需求.md（可跳过）
 - [ ] Step 0: qagent generate <需求文件> --out <输出目录>（初始化流水线状态）
 - [ ] Step 1: 解析需求（PRD + 设计文档合并摄入）
-- [ ] Step 2: 生成 {output_dir}/test-requirements.md 及导图（.drawio / .xmind）
+- [ ] Step 2: 生成 {output_dir}/test-requirements.md 及思维导图 test-requirements.xmind
 - [ ] Step 3: 生成 {output_dir}/test-plan.md（基于测试需求）
 - [ ] Step 4: 生成 {output_dir}/risk.md
 - [ ] Step 5: 生成 {output_dir}/coverage-matrix.md（覆盖契约，先于用例）
@@ -97,7 +97,7 @@ qagent generate <需求文件> --out <输出目录>
 基于 test-requirements.md，按 qa-test-design 技能与 `templates/test-plan.md` 生成 `{output_dir}/test-plan.md`。
 `## 2. 需求条目清单` 下 requirements 块格式必须为 `RID: 描述`；R 与 PRE 条目不得遗漏。
 第 5 节下必须含 `### 5.1 测试层级`。
-同步写出 `{output_dir}/test-requirements.drawio`（diagrams.net / VS Code 打开）。`qagent check` 不因缺少导图失败。已有需求可用 `qagent mindmap test-requirements.md -o test-requirements.drawio`。
+Step 2 会自动生成 `{output_dir}/test-requirements.xmind`（XMind 2020+ 打开）。`qagent check` 不因缺少导图失败；需要 Draw.io 格式时手动转换：`qagent mindmap test-requirements.md -o test-requirements.drawio`。
 
 ### Step 4：生成风险分析
 
@@ -146,7 +146,7 @@ qagent pipeline validate-export --out output
 
 ## 完成标准
 
-回复用户时列出：产物路径（test-requirements.md、test-requirements.drawio、test-plan.md、risk.md、coverage-matrix.md、testcases.md、qa-review.md、testcases.xlsx）、用例总数、P0/P1/P2 统计、需求覆盖、需求假设清单（如有）。
+回复用户时列出：产物路径（test-requirements.md、test-requirements.xmind、test-plan.md、risk.md、coverage-matrix.md、testcases.md、qa-review.md、testcases.xlsx）、用例总数、P0/P1/P2 统计、需求覆盖、需求假设清单（如有）。
 
 ## 反模式（禁止）
 
