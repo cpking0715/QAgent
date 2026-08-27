@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
@@ -111,6 +112,10 @@ def _next_stage(store: JobStore, job_id: str) -> dict | None:
     }
 
 
+# live 尾流上限：只保留最近片段，控制 SSE 快照体积
+_LIVE_TAIL_CHARS = 400
+
+
 class QAgentService:
     def __init__(
         self,
@@ -120,6 +125,9 @@ class QAgentService:
     ) -> None:
         self.store = store
         self._llm_factory = llm_factory or (lambda: OpenAILLM(resolve_config().llm))
+        # 运行中任务的实时尾流（内存态，不落盘）：{job_id: {step, batch, tail, thinking}}
+        self._live: dict[str, dict[str, str]] = {}
+        self._live_lock = threading.Lock()
         workers = max_pipeline
         if workers is None:
             try:
@@ -132,6 +140,53 @@ class QAgentService:
 
     def _llm(self) -> LLMClient:
         return self._llm_factory()
+
+    # ── live 尾流：LLM delta → 内存缓冲 → _public 注入 → SSE 快照 diff 自动推送 ──
+    def _live_clear(self, job_id: str) -> None:
+        with self._live_lock:
+            self._live.pop(job_id, None)
+
+    def _live_snapshot(self, job_id: str) -> dict | None:
+        with self._live_lock:
+            live = self._live.get(job_id)
+            return dict(live) if live else None
+
+    def _make_live_cb(self, job_id: str, holder: dict, field: str) -> "Callable[[str], None]":
+        """构造 LLM delta 回调：累积到指定字段并只留尾部；step 取自共享 holder。"""
+        def _cb(text: str) -> None:
+            if not text:
+                return
+            with self._live_lock:
+                live = self._live.setdefault(
+                    job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
+                )
+                live["step"] = holder.get("step") or live.get("step", "")
+                live[field] = ((live.get(field) or "") + text)[- _LIVE_TAIL_CHARS:]
+        return _cb
+
+    def _live_step(self, job_id: str, value: str) -> None:
+        """步骤切换：更新 live 标题并清空上一阶段尾流。"""
+        with self._live_lock:
+            live = self._live.setdefault(
+                job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
+            )
+            live["step"] = value
+            live["tail"] = ""
+            live["thinking"] = ""
+
+    def _live_batch(self, job_id: str, text: str) -> None:
+        with self._live_lock:
+            live = self._live.setdefault(
+                job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
+            )
+            live["batch"] = text
+
+    def _public(self, job_id: str) -> dict:
+        data = _public_job(self.store, job_id)
+        live = self._live_snapshot(job_id)
+        if live:
+            data["live"] = live
+        return data
 
     def create_job(self, owner: str, uploads: list[tuple[str, bytes]], title: str = "") -> dict:
         meta = self.store.create(owner=owner, title=title)
@@ -159,10 +214,10 @@ class QAgentService:
         self.store.update(meta.id, lambda m: setattr(m, "awaiting_scope", awaiting))
         if awaiting:
             self.store.append_chat(meta.id, "assistant", SCOPE_DRAFT)
-        return _public_job(self.store, meta.id)
+        return self._public(meta.id)
 
     def get_job(self, job_id: str) -> dict:
-        return _public_job(self.store, job_id)
+        return self._public(job_id)
 
     def list_jobs(self, owner: str | None = None) -> list[dict]:
         out = []
@@ -192,6 +247,7 @@ class QAgentService:
         if from_step == "testcases" and not self.store.can_resume_from_matrix(job_id):
             raise RuntimeError("尚未生成覆盖矩阵，不能只跑矩阵后")
         self.store.clear_logs(job_id)
+        self._live_clear(job_id)
 
         def _mark(m) -> None:
             m.status = "running"
@@ -216,8 +272,8 @@ class QAgentService:
         # update 内部持 per-job 锁完成 读→改→写，
         # 与流水线线程的 meta 写入串行化，取消标志不会被覆盖丢失
         self.store.update(job_id, lambda m: setattr(m, "cancel_requested", True))
-        self.store.append_log(job_id, "收到终止请求，将在当前 LLM 调用结束后停止")
-        return _public_job(self.store, job_id)
+        self.store.append_log(job_id, "收到终止请求，正在停止生成…")
+        return self._public(job_id)
 
     def _run_pipeline(self, job_id: str, from_step: str, stop_after: str | None = None) -> None:
         lock = self.store.job_lock(job_id)
@@ -242,6 +298,8 @@ class QAgentService:
                 self.store.update(job_id, _failed)
                 self.store.append_log(job_id, f"ERROR: {exc}")
                 logger.exception("任务 %s 流水线失败", job_id)
+            finally:
+                self._live_clear(job_id)
 
     def _run_pipeline_locked(
         self, job_id: str, from_step: str, stop_after: str | None = None,
@@ -262,6 +320,8 @@ class QAgentService:
             compiled.parent.mkdir(parents=True, exist_ok=True)
             compiled.write_text("# 空需求\n", encoding="utf-8")
 
+        live_holder: dict = {"step": ""}
+
         def on_log(message: str) -> None:
             self.store.append_log(job_id, message)
 
@@ -273,6 +333,12 @@ class QAgentService:
             # 每步开始时上一步产物已落盘：即时刷新产物清单，
             # SSE 会把更新推给前端（交付卡片/步骤条绿勾/预览下拉实时出现）
             self.store.refresh_artifacts(job_id)
+            # live 尾流同步切换标题并清空上一阶段内容
+            live_holder["step"] = value
+            self._live_step(job_id, value)
+
+        def on_progress(text: str) -> None:
+            self._live_batch(job_id, text)
 
         def should_cancel() -> bool:
             # load 走内存缓存，不再每条日志读盘
@@ -282,9 +348,14 @@ class QAgentService:
         # 流式模式下 LLM 在 chunk 间检查该回调，取消延迟从"整次调用"降到秒级
         if should_cancel and hasattr(llm, "should_cancel"):
             llm.should_cancel = should_cancel
+        # 流式 delta → live 尾流：随 SSE 快照推给前端，生成过程实时可见
+        if hasattr(llm, "on_content_delta"):
+            llm.on_content_delta = self._make_live_cb(job_id, live_holder, "tail")
+        if hasattr(llm, "on_thinking_delta"):
+            llm.on_thinking_delta = self._make_live_cb(job_id, live_holder, "thinking")
         runner = QAgentRunner(
             config, llm, on_log=on_log, should_cancel=should_cancel,
-            on_step=on_step,
+            on_step=on_step, on_progress=on_progress,
         )
         result = runner.run(
             compiled, start_from=from_step, stop_after=stop_after,
@@ -434,6 +505,8 @@ class QAgentService:
                 return bool(self.store.load(job_id).cancel_requested)
 
             def _finalize() -> None:
+                self._live_clear(job_id)
+
                 def _mark(m) -> None:
                     if m.status == "revising":
                         if m.cancel_requested:
@@ -455,6 +528,12 @@ class QAgentService:
                 llm = self._llm()
                 if hasattr(llm, "should_cancel"):
                     llm.should_cancel = _cancelled
+                # 审阅流式尾流：live.head 直接用审阅标签
+                review_holder: dict = {"step": f"AI 审阅 · {label}"}
+                if hasattr(llm, "on_content_delta"):
+                    llm.on_content_delta = self._make_live_cb(job_id, review_holder, "tail")
+                if hasattr(llm, "on_thinking_delta"):
+                    llm.on_thinking_delta = self._make_live_cb(job_id, review_holder, "thinking")
                 text = llm.complete(REVIEW_SYSTEM, prompt).strip()
             except LLMCancelled:
                 # 用户终止：不再落审阅结果
@@ -537,7 +616,10 @@ class QAgentService:
                 # 分段工作流：范围确认后先只生成测试需求，人工确认后再继续
                 stop = "test_requirements" if result["rerun"] == "requirements" else None
                 self.start_run(job_id, result["rerun"], stop_after=stop)
-            except RuntimeError as exc:
+            except (RuntimeError, ValueError) as exc:
+                # 重跑没起来必须让用户在对话流里看到原因，而不是只进服务端日志
+                msg = f"重跑未启动：{exc}"
+                self.store.append_chat(job_id, "assistant", msg)
                 logger.warning("任务 %s 对话后重跑失败: %s", job_id, exc)
 
     def _chat_locked(self, job_id: str, message: str, persist_user: bool) -> dict:
@@ -548,10 +630,19 @@ class QAgentService:
 
             self.store.update(job_id, _cancelled)
             return {"ok": False, "reply": "已终止", "notes": [], "rerun": None}
+        llm = self._llm()
+
+        def _cancelled() -> bool:
+            # 修订同样响应终止：流式模式下 chunk 间生效
+            return bool(self.store.load(job_id).cancel_requested)
+
+        if hasattr(llm, "should_cancel"):
+            llm.should_cancel = _cancelled
         try:
-            result = run_chat(
-                self.store, job_id, message, self._llm(), persist_user=persist_user,
-            )
+            result = run_chat(self.store, job_id, message, llm, persist_user=persist_user)
+        except LLMCancelled:
+            self.store.append_chat(job_id, "assistant", "已终止")
+            result = {"ok": False, "reply": "已终止", "notes": [], "rerun": None}
         except Exception as exc:
             self.store.append_chat(job_id, "assistant", f"回复失败：{exc}")
             result = {"ok": False, "reply": str(exc), "notes": [], "rerun": None}

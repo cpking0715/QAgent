@@ -118,21 +118,21 @@ def patch_plan(
 
 def upsert_cases(store: JobStore, job_id: str, incoming: list[dict]) -> str:
     config = job_config(store, job_id)
+    # 新增用例依赖方案（requirement_ref 归一）与矩阵（场景→需求映射），缺一拒绝写入，
+    # 防止在空任务上凭空造出无追溯的孤儿用例文件
+    if not config.test_plan_path.is_file():
+        raise FileNotFoundError("还没有 test-plan.md，无法新增用例（请先完成方案阶段）")
+    if not config.coverage_matrix_path.is_file():
+        raise FileNotFoundError("还没有 coverage-matrix.md，无法校验用例追溯")
     existing: list[dict] = []
     if config.testcases_path.is_file():
         existing = parse_cases(config.testcases_path)
-    req_items: list[tuple[str, str]] = []
-    if config.test_plan_path.is_file():
-        req_items = parse_requirement_items(config.test_plan_path)
-    req_ids = {rid for rid, _ in req_items} or (
-        parse_requirement_ids(config.test_plan_path) if config.test_plan_path.is_file() else set()
-    )
-    sc_to_req = {}
-    if config.coverage_matrix_path.is_file():
-        sc_to_req = {
-            row.scenario_id: row.requirement_id
-            for row in parse_coverage_matrix(config.coverage_matrix_path)
-        }
+    req_items = parse_requirement_items(config.test_plan_path)
+    req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(config.test_plan_path)
+    sc_to_req = {
+        row.scenario_id: row.requirement_id
+        for row in parse_coverage_matrix(config.coverage_matrix_path)
+    }
     cleaned = [
         normalize_case(dict(case), req_ids, sc_to_req, req_items=req_items)
         for case in incoming
@@ -157,8 +157,15 @@ def validate_and_export(store: JobStore, job_id: str, fill_gaps: bool = True) ->
     warnings: list[str] = []
     cases: list[dict] | None = None
     rows = None
+    # 产物不完整时必须如实报告缺失，不能静默跳过校验后兜底返回成功
+    missing = [
+        name for name, path in (
+            ("testcases.md", config.testcases_path),
+            ("coverage-matrix.md", config.coverage_matrix_path),
+        ) if not path.is_file()
+    ]
     # 只解析一次，供补齐/渲染/导出共用（校验仍独立读盘验证真实产物）
-    if config.testcases_path.is_file() and config.coverage_matrix_path.is_file():
+    if not missing:
         cases = parse_cases(config.testcases_path)
         rows = parse_coverage_matrix(config.coverage_matrix_path)
         if fill_gaps and config.test_plan_path.is_file():
@@ -192,8 +199,17 @@ def validate_and_export(store: JobStore, job_id: str, fill_gaps: bool = True) ->
         if errors:
             store.refresh_artifacts(job_id)
             return {"ok": False, "errors": errors, "warnings": warnings}
+        store.refresh_artifacts(job_id)
+        return {"ok": True, "errors": [], "warnings": warnings}
     store.refresh_artifacts(job_id)
-    return {"ok": True, "errors": [], "warnings": warnings}
+    return {
+        "ok": False,
+        # incomplete：缺产物类失败。已写入的内容有效（如 patch_plan 只依赖方案），
+        # 调用方不应据此回滚，只如实提示缺什么
+        "incomplete": True,
+        "errors": [f"缺少 {name}，无法校验导出" for name in missing],
+        "warnings": warnings,
+    }
 
 
 def snapshot_output(store: JobStore, job_id: str) -> Path:

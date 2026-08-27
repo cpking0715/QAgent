@@ -34,16 +34,18 @@ _SYSTEM_TEMPLATE = """你是 QAgent 修订助手。只能改当前任务已生�
 {
   "reply": "给用户的中文说明",
   "actions": [
-    {"op": "read_artifact", "name": "plan|cases|matrix|risk", "query": "可选关键词"},
+    {"op": "read_artifact", "name": "plan|cases|matrix|risk|requirements|review", "query": "可选关键词"},
     {"op": "patch_plan", "add": [{"id": "R99", "text": "描述"}], "edit": {"R1": "新描述"}},
     {"op": "upsert_cases", "cases": [{"id": "TC-XX-001", "title": "...", "priority": "P1", "type": "功能", "preconditions": [], "steps": ["..."], "expected": "...", "design_method": "场景法", "requirement_ref": "R1"}]},
     {"op": "delete_cases", "ids": ["TC-XX-001"]},
     {"op": "validate_and_export", "fill_gaps": true},
-    {"op": "rerun", "from_step": "testcases"}
+    {"op": "rerun", "from_step": "requirements"}
   ]
 }
 规则：
-- 能局部改就不要 rerun。rerun 只在用户明确要求重跑时使用。
+- 能局部改就不要 rerun。rerun 只在用户明确要求重跑/继续生成时使用。
+- 用户说「继续 / 开始 / 接着生成」且当前产物缺失或不完整时，用 rerun from_step=requirements（从头补齐），不要用 testcases。
+- 上下文「当前产物」列出的才是实际存在的文件；缺方案或缺矩阵时禁止 upsert_cases / patch_plan（会被拒绝），应 rerun from_step=requirements 从头补齐。
 - 改完方案或用例后必须带一条 validate_and_export。
 - 不要一次输出超过 {max_cases_per_action} 条用例。
 - upsert 每条必须带 requirement_ref，且只能是当前方案里已有的 R 编号。
@@ -194,6 +196,10 @@ def apply_actions(
             step = str(action.get("from_step") or "testcases")
             if step not in {"requirements", "testcases"}:
                 step = "testcases"
+            # testcases 起点要求矩阵已存在；缺失时降级为从头重跑，避免 start_run 必然报错
+            if step == "testcases" and not (store.output_dir(job_id) / "coverage-matrix.md").is_file():
+                step = "requirements"
+                notes.append("尚未生成覆盖矩阵，改为从头重跑")
             rerun_from = step
             notes.append(f"将从 {step} 重跑流水线")
         else:
@@ -201,9 +207,32 @@ def apply_actions(
     return notes, last_validate, rerun_from
 
 
-def _job_chat_context(store: JobStore, job_id: str) -> str:
+_ARTIFACT_LABELS = {
+    "test-requirements.md": "测试需求",
+    "test-requirements.xmind": "需求导图",
+    "test-plan.md": "测试方案",
+    "risk.md": "风险分析",
+    "coverage-matrix.md": "覆盖矩阵",
+    "testcases.md": "测试用例",
+    "qa-review.md": "QA Review",
+    "testcases.xlsx": "用例Excel",
+}
+
+
+def _artifact_inventory(store: JobStore, job_id: str) -> str:
+    """当前实际存在的产物清单：模型据此决定 read/upsert/rerun，避免盲试被守卫拒绝。"""
     out = store.output_dir(job_id)
-    chunks: list[str] = []
+    found = [label for name, label in _ARTIFACT_LABELS.items() if (out / name).is_file()]
+    return "、".join(found) if found else "无（尚无任何产物）"
+
+
+def _job_chat_context(store: JobStore, job_id: str) -> str:
+    meta = store.load(job_id)
+    head = f"当前产物：{_artifact_inventory(store, job_id)}"
+    if meta.current_step:
+        head += f"（阶段：{meta.current_step}）"
+    out = store.output_dir(job_id)
+    chunks: list[str] = [head]
     plan = out / "test-plan.md"
     if plan.is_file():
         try:
@@ -220,7 +249,7 @@ def _job_chat_context(store: JobStore, job_id: str) -> str:
         chunks.append(
             f"已有用例约 {n} 条；正文是否含性能/耗时/SLA：{'是' if artifact_has_perf(text) else '否'}"
         )
-    return "\n".join(chunks) or "尚无产物"
+    return "\n".join(chunks)
 
 
 def _case_ids(store: JobStore, job_id: str) -> set[str]:
@@ -325,7 +354,7 @@ def run_chat(
             "notes": [],
             "rerun": None,
         }
-    if validated and not validated.get("ok"):
+    if validated and not validated.get("ok") and not validated.get("incomplete"):
         errors = list(validated.get("errors") or [])
         bad = _drop_bad_new_cases(store, job_id, existing_ids, errors)
         new_left = _case_ids(store, job_id) - existing_ids
