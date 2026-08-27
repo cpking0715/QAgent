@@ -179,6 +179,7 @@ class QAgentRunner:
         on_log: Callable[[str], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         on_step: Callable[[str, int, int, str], None] | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -186,6 +187,7 @@ class QAgentRunner:
         self._on_log = on_log
         self._should_cancel = should_cancel or (lambda: False)
         self._on_step = on_step
+        self._on_progress = on_progress
 
     def _stepno(self, step: PipelineStep) -> int:
         return STEP_ORDER.index(step) + 1
@@ -194,6 +196,11 @@ class QAgentRunner:
         """结构化进度上报（step_id / 序号 / 总数 / 标签），供服务层直接展示。"""
         if self._on_step:
             self._on_step(step.value, self._stepno(step), len(STEP_ORDER), step.value)
+
+    def _notify_progress(self, text: str) -> None:
+        """批次级进度上报（如"用例批次 3/7"），供服务层 live 尾流展示。"""
+        if self._on_progress:
+            self._on_progress(text)
 
     def _check_cancel(self) -> None:
         if self._should_cancel():
@@ -265,14 +272,22 @@ class QAgentRunner:
         total = len(chunks)
         workers = min(MAX_WORKERS, total)
         self._log(f"  覆盖矩阵按需求分 {total} 批，并行 {workers} 路")
+        self._notify_progress(f"共 {total} 批")
 
-        def work(index: int, reqs: list[str]) -> tuple[int, list[CoverageRow]]:
+        def work(index: int, reqs: list[str]) -> tuple[int, list[CoverageRow] | None]:
             self._check_cancel()
             sys_prompt, user_prompt = build_coverage_matrix_prompt(
                 treq_content, plan_content, risk_content, self.config,
                 requirement_ids=reqs,
             )
-            raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+            try:
+                raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+            except JobCancelled:
+                raise
+            except RuntimeError as exc:
+                # 单批次 LLM 失败不拖垮整轮：其余批次继续，缺失需求由 finalize 补齐
+                self._log(f"  矩阵批次 {index}/{total} 生成失败: {exc}")
+                return index, None
             try:
                 return index, parse_coverage_matrix_text(raw)
             except ValueError as exc:
@@ -280,6 +295,7 @@ class QAgentRunner:
                 return index, []
 
         by_index: dict[int, list[CoverageRow]] = {}
+        done = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 pool.submit(work, index, chunk)
@@ -289,7 +305,11 @@ class QAgentRunner:
                 self._check_cancel()
                 index, rows = future.result()
                 by_index[index] = rows
-                self._log(f"  矩阵批次 {index}/{total} 解析到 {len(rows)} 行")
+                done += 1
+                self._notify_progress(f"已完成 {done}/{total} 批")
+                self._log(f"  矩阵批次 {index}/{total} 解析到 {len(rows or [])} 行")
+        if all(by_index.get(i) is None for i in range(1, total + 1)):
+            raise RuntimeError(f"覆盖矩阵 {total} 个批次全部生成失败")
 
         merged: list[CoverageRow] = []
         for index in range(1, total + 1):
@@ -312,8 +332,9 @@ class QAgentRunner:
         total = len(chunks)
         workers = min(MAX_WORKERS, total)
         self._log(f"  用例 {total} 批并行 {workers} 路，每批最多 {CASE_BATCH_SIZE} 行")
+        self._notify_progress(f"共 {total} 批")
 
-        def work(index: int, chunk: list[CoverageRow]) -> tuple[int, list[dict]]:
+        def work(index: int, chunk: list[CoverageRow]) -> tuple[int, list[dict] | None]:
             self._check_cancel()
             matrix_slice = render_coverage_table(chunk)
             batch_req_ids = sorted({row.requirement_id for row in chunk})
@@ -321,17 +342,26 @@ class QAgentRunner:
                 treq_content, plan_content, risk_content, matrix_slice, self.config,
                 requirement_ids=batch_req_ids,
             )
-            raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+            try:
+                raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+            except JobCancelled:
+                raise
+            except RuntimeError as exc:
+                # 单批次 LLM 失败不拖垮整轮：其余批次结果保留，缺行由校验阶段兜底
+                self._log(f"  批次 {index}/{total} 生成失败: {exc}")
+                return index, None
             try:
                 incoming = parse_cases_text(raw)
             except ValueError as exc:
-                self._log(f"  批次 {index} 解析失败: {exc}")
+                self._log(f"  批次 {index}/{total} 解析失败: {exc}")
                 incoming = []
             kept = keep_one_case_per_row(incoming, chunk)
             kept = fill_missing_cases(kept, chunk)
             return index, kept
 
         cases: list[dict] = []
+        done = 0
+        failed = 0
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 pool.submit(work, index, chunk)
@@ -340,8 +370,17 @@ class QAgentRunner:
             for future in as_completed(futures):
                 self._check_cancel()
                 index, incoming = future.result()
+                done += 1
+                self._notify_progress(f"已完成 {done}/{total} 批")
+                if incoming is None:
+                    failed += 1
+                    continue
                 self._log(f"  批次 {index}/{total} 保留 {len(incoming)} 条（一行一条）")
                 cases = merge_cases(cases, incoming)
+        if failed == total:
+            raise RuntimeError(f"用例生成 {total} 个批次全部失败")
+        if failed:
+            self._log(f"  WARNING: {failed}/{total} 个批次生成失败，缺失行由校验阶段兜底")
         return cases
 
     # 步级续跑：起点 → 需要从磁盘复用的上游产物

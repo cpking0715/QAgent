@@ -23,7 +23,7 @@ class LLMConfig:
     timeout: int = 600              # 单次请求超时（秒）
     retries: int = 3                # 429/5xx/网络错误的重试次数
     backoff_seconds: float = 1.0    # 重试退避基数（指数退避：1x/2x/4x）
-    stream: bool = False            # 流式输出：可在 chunk 间响应取消（取消延迟秒级）
+    stream: bool = True             # 流式输出：可在 chunk 间响应取消（默认开，终止秒级生效；网关不支持流式时改回 false）
 
     def resolve_api_key(self, cli_override: str | None = None) -> str:
         """优先级：CLI > 配置文件 api_key > 环境变量。"""
@@ -259,7 +259,7 @@ def resolve_config(
             timeout=int(llm_raw.get("timeout", 600)),
             retries=int(llm_raw.get("retries", 3)),
             backoff_seconds=float(llm_raw.get("backoff_seconds", 1.0)),
-            stream=bool(llm_raw.get("stream", False)),
+            stream=bool(llm_raw.get("stream", True)),
         )
     else:
         llm = LLMConfig()

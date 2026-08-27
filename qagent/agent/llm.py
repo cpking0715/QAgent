@@ -26,6 +26,16 @@ class LLMCancelled(Exception):
     """LLM 流式输出期间收到终止请求。"""
 
 
+def _emit(cb: "Callable[[str], None] | None", text: str) -> None:
+    """触发注入回调：回调异常只影响尾流展示，不拖垮 LLM 调用本身。"""
+    if cb is None:
+        return
+    try:
+        cb(text)
+    except Exception:
+        pass
+
+
 _GATE_LOCK = threading.Lock()
 _GATE: threading.BoundedSemaphore | None = None
 
@@ -54,6 +64,9 @@ class OpenAILLM:
         self.api_key = config.resolve_api_key(api_key)
         # 可由服务层注入：流式读取的每个 chunk 之间检查，实现秒级取消
         self.should_cancel: "Callable[[], bool] | None" = None
+        # 可由服务层注入：流式 delta 回调，实现生成过程实时可见（尾流/思考区）
+        self.on_content_delta: "Callable[[str], None] | None" = None
+        self.on_thinking_delta: "Callable[[str], None] | None" = None
 
     def _complete_once(self, system: str, user: str) -> str:
         if not self.api_key:
@@ -117,10 +130,15 @@ class OpenAILLM:
             except json.JSONDecodeError:
                 continue
             try:
-                content = chunk["choices"][0]["delta"].get("content")
+                delta = chunk["choices"][0]["delta"]
             except (KeyError, IndexError, TypeError):
                 continue
+            thinking = delta.get("reasoning_content")
+            if thinking:
+                _emit(self.on_thinking_delta, thinking)
+            content = delta.get("content")
             if content:
+                _emit(self.on_content_delta, content)
                 parts.append(content)
         return "".join(parts)
 
@@ -157,9 +175,18 @@ class MockLLM:
     def __init__(self, responses: dict[str, str] | None = None) -> None:
         self._responses = responses or {}
         self.calls: list[tuple[str, str]] = []
+        # 与 OpenAILLM 同名可注入回调，保持服务层注入逻辑对 Mock 一致
+        self.on_content_delta: "Callable[[str], None] | None" = None
+        self.on_thinking_delta: "Callable[[str], None] | None" = None
 
     def complete(self, system: str, user: str) -> str:
         self.calls.append((system, user))
+        text = self._resolve(system, user)
+        if text and self.on_content_delta is not None:
+            self.on_content_delta(text)
+        return text
+
+    def _resolve(self, system: str, user: str) -> str:
         if "矩阵结构无效" in user:
             return self._responses.get("__fix_matrix__", self._responses.get("coverage-matrix", ""))
         if "修正" in user or "校验失败" in user:
