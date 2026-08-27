@@ -131,6 +131,20 @@
     .msgs {
       flex: 1; overflow: auto; padding: 8px 0 16px;
     }
+    /* 运行中常驻进度栏：固定占位于消息区上方，状态卡再长也不被挤出视口 */
+    .pipe-live {
+      display: none; align-items: center; gap: 14px;
+      padding: 8px 24px; flex-shrink: 0;
+      background: var(--surface); border-bottom: 1px solid var(--line);
+    }
+    .pipe-live:not([hidden]) { display: flex; }
+    .pipe-live .stepper { flex: 1; margin-top: 0; }
+    .pipe-live-meta {
+      flex: none; max-width: 240px; text-align: right;
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
     .welcome {
       max-width: 720px; margin: 7vh auto 0; text-align: center; padding: 0 24px;
     }
@@ -207,7 +221,10 @@
       color: var(--faint); margin-bottom: 8px; text-transform: uppercase;
     }
     .card-eyebrow::after { content: ""; flex: 1; border-top: 1px solid var(--line); transform: translateY(-1px); }
-    .deliverables { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .deliverables {
+      margin-top: 12px; display: flex; flex-direction: column; gap: 8px;
+      max-height: 300px; overflow-y: auto; padding: 2px;
+    }
     .deliv {
       border: 1px solid var(--line); border-radius: var(--r-m); padding: 10px 12px;
       background: #fbfcfa; cursor: pointer;
@@ -229,6 +246,37 @@
       color: var(--muted); font-family: var(--mono); font-size: 11.5px;
       margin-top: 8px; max-height: 4.5em; overflow: hidden;
       font-variant-numeric: tabular-nums;
+    }
+    /* 实时生成尾流：终端风，delta 随 SSE 快照(约1s)刷新，完成后随状态卡重绘消失 */
+    .live-stream {
+      margin-top: 10px; border: 1px solid var(--term-line); border-radius: var(--r-m);
+      background: var(--term-bg); overflow: hidden;
+    }
+    .live-head {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 12px 6px; border-bottom: 1px solid var(--term-line);
+      font-family: var(--mono); font-size: 10.5px; letter-spacing: .06em; color: var(--term-fg);
+    }
+    .live-head::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none;
+      background: var(--ok); animation: blink 1.4s infinite;
+    }
+    .live-thinking {
+      padding: 6px 12px; border-bottom: 1px dashed var(--term-line);
+      font-family: var(--mono); font-size: 10.5px; line-height: 1.6; color: #8fa39a;
+      white-space: pre-wrap;
+      /* 按整行截断（自动省略号），避免 max-height 硬裁切半个字 */
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .live-tail {
+      max-height: 140px; overflow-y: auto; padding: 8px 12px;
+      font-family: var(--mono); font-size: 11.5px; line-height: 1.7;
+      color: var(--term-fg); white-space: pre-wrap; word-break: break-word;
+    }
+    .live-caret {
+      display: inline-block; width: 7px; height: 12px; margin-left: 2px;
+      background: var(--accent); vertical-align: -2px; animation: blink 1s infinite;
     }
     .composer-wrap { padding: 8px 24px 16px; }
     /* 命令条：贴底工作面板，不再是悬浮药丸 */
@@ -585,6 +633,7 @@
         </div>
       </div>
     </div>
+    <div class="pipe-live" id="pipeLive" hidden></div>
     <div class="msgs" id="msgs"></div>
     <div class="composer-wrap">
       <div class="composer" id="composer">
@@ -662,7 +711,7 @@
 const $ = id => document.getElementById(id);
 const ic = n => `<svg class="svg-i" aria-hidden="true"><use href="#${n}"/></svg>`;
 const STATUS = { uploaded: "待生成", running: "生成中", ready: "已完成", revising: "修订中", failed: "失败", cancelled: "已终止" };
-let current = null, timer = null, pending = [], queuedChat = "", jobBusy = false;
+let current = null, timer = null, pending = [], queuedChat = "", queuedChatFor = null, jobBusy = false;
 let evtSource = null, lastListAt = 0;
 let lastJob = null, logsExpanded = false, reviewingKey = null;
 const ART_LABELS = {
@@ -993,6 +1042,16 @@ async function openInEditor(name) {
 }
 $("openWithCancel").onclick = () => $("openWith").classList.remove("show");
 $("openWith").onclick = e => { if (e.target === $("openWith")) $("openWith").classList.remove("show"); };
+function liveStreamHTML(live) {
+  const batch = live.batch ? ` · ${esc(live.batch)}` : "";
+  const thinking = live.thinking
+    ? `<div class="live-thinking">${esc(live.thinking)}</div>` : "";
+  return `<div class="live-stream">
+    <div class="live-head">${esc(live.step || "生成中")}${batch}</div>
+    ${thinking}
+    <div class="live-tail">${esc(live.tail || "")}<span class="live-caret"></span></div>
+  </div>`;
+}
 function thinkingCard(job) {
   const live = isBusyStatus(job.status);
   const failed = job.status === "failed";
@@ -1010,6 +1069,7 @@ function thinkingCard(job) {
     ${job.case_count != null ? ` · ${job.case_count} 条用例` : ""}
     ${errors.length ? `<div style="color:var(--err);margin-top:6px">${esc(errors.join("; "))}</div>` : ""}
     ${stepperHTML(job)}
+    ${live && job.live ? liveStreamHTML(job.live) : ""}
     ${last ? `<div class="log-line">${esc(last)}</div>` : ""}
     ${logsBlock}
     ${["ready","failed","cancelled"].includes(job.status) || Object.keys(job.artifacts || {}).length ? artCards(job) : ""}
@@ -1018,6 +1078,10 @@ function thinkingCard(job) {
         data-from="${esc(job.stage.from)}" data-stop="${esc(job.stage.stop_after || "")}">
         ${ic("i-check")}确认无误，${esc(job.stage.label)} →</button>
       <div class="log-line">修改产物可直接点抽屉里的「编辑」，或对话告诉我调整</div></div>` : ""}
+    ${["ready", "failed", "cancelled"].includes(job.status) && !job.stage && !Object.keys(job.artifacts || {}).length ? `
+      <div><button type="button" class="phase-next" data-from="requirements" data-stop="test_requirements">
+        ${ic("i-check")}从头开始生成 →</button>
+      <div class="log-line">上次生成终止时产物尚未落盘，点此重新开始（先出测试需求供确认）</div></div>` : ""}
   </div>`;
 }
 function pendingReplyHTML() {
@@ -1027,6 +1091,12 @@ function renderThread(job) {
   if (!lastJob || lastJob.id !== job.id) logsExpanded = false;
   lastJob = job;
   jobBusy = isBusyStatus(job.status);
+  // 运行/修订中：常驻进度栏，复用 stepperHTML（同一套状态判定），不随消息流滚走
+  $("pipeLive").hidden = !jobBusy;
+  if (jobBusy) {
+    $("pipeLive").innerHTML = stepperHTML(job) +
+      `<div class="pipe-live-meta">${esc(job.current_step || STATUS[job.status] || "")}</div>`;
+  }
   const canResume = !!job.can_resume_cases;
   const arts = job.artifacts || {};
   $("runFull").disabled = jobBusy;
@@ -1053,6 +1123,9 @@ function renderThread(job) {
   }
   $("msgs").innerHTML = parts.join("");
   $("msgs").scrollTop = $("msgs").scrollHeight;
+  // 实时尾流盒内滚底：每次重绘后都锚定最新内容
+  const liveTail = $("msgs").querySelector(".live-tail");
+  if (liveTail) liveTail.scrollTop = liveTail.scrollHeight;
   $("msgs").querySelectorAll(".phase-next").forEach(b => {
     b.onclick = () => run(b.dataset.from, b.dataset.stop || null);
   });
@@ -1109,6 +1182,7 @@ function showWelcome() {
   current = null;
   jobBusy = false;
   $("threadBar").hidden = true;
+  $("pipeLive").hidden = true;
   $("msgs").innerHTML = welcomeHTML();
   $("msgs").querySelectorAll("[data-act=upload]").forEach(b => b.onclick = () => $("files").click());
   $("msgs").querySelectorAll("[data-act=hint]").forEach(b => {
@@ -1198,8 +1272,8 @@ async function select(id) {
   await refreshJobs();
   if (current !== id) return;
   if ($("drawer").classList.contains("open") && $("previewName").value) loadPreview();
-  if (queuedChat && (j.status === "ready" || j.awaiting_scope)) {
-    const msg = queuedChat; queuedChat = "";
+  if (queuedChat && queuedChatFor === id && (j.status === "ready" || j.awaiting_scope)) {
+    const msg = queuedChat; queuedChat = ""; queuedChatFor = null;
     await api("/api/jobs/"+id+"/chat", {
       method:"POST",
       headers:{...headers(),"Content-Type":"application/json"},
@@ -1261,14 +1335,26 @@ $("saveArtifact").onclick = async () => {
   loadPreview();
   select(current);  // 刷新阶段与产物状态
 };
-async function createAndRun() {
+async function createAndRun(queuedText) {
   if (!pending.length) return;
   const fd = new FormData();
   for (const f of pending) fd.append("files", f);
   pending = []; renderPending(); syncSend();
   const res = await fetch("/api/jobs", {method:"POST", headers: headers(), body: fd});
   const data = await res.json();
-  if (!res.ok) { toast(data.error || "创建失败", "err"); return; }
+  if (!res.ok) {
+    toast(data.error || "创建失败", "err");
+    // 创建失败：待发文字退还输入框，不再残留为跨任务误投的队列
+    if (queuedText) {
+      $("chatText").value = queuedText;
+      $("chatText").oninput();
+      $("chatText").focus();
+    }
+    return;
+  }
+  // 排队文字只投递给刚创建的这个任务
+  queuedChat = queuedText || "";
+  queuedChatFor = data.id;
   await select(data.id);
   if (!data.awaiting_scope) {
     // 分段工作流：从 auto 起点缺什么补什么（已上传的测试需求/方案等直接复用）
@@ -1288,8 +1374,7 @@ async function send() {
   const text = $("chatText").value.trim();
   if (pending.length) {
     $("chatText").value = "";
-    if (text) queuedChat = text;
-    await createAndRun();
+    await createAndRun(text);
     return;
   }
   if (!text) return;
@@ -1387,6 +1472,8 @@ $("runCases").onclick = () => {
 };
 async function cancelCurrent() {
   if (!current) return;
+  // 立即反馈：流式模式下取消在 chunk 间秒级生效，但状态翻转仍需一次往返
+  $("status").innerHTML = '<span class="dot running"></span>正在终止…';
   try {
     await api("/api/jobs/"+current+"/cancel", {method:"POST"});
   } catch (e) {
