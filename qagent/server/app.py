@@ -23,24 +23,42 @@ from qagent.server.service import QAgentService
 logger = logging.getLogger("qagent.server.app")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_INDEX_CACHE: bytes | None = None
+_INDEX_CACHE: tuple[int, bytes] | None = None  # (mtime_ns, html)：页面改动即时生效，无需重启
 SSE_INTERVAL_SECONDS = 1.0
 _TERMINAL_STATUSES = {"ready", "failed", "cancelled", "uploaded"}
 
 
 def _index_html() -> bytes:
     global _INDEX_CACHE
-    if _INDEX_CACHE is not None:
-        return _INDEX_CACHE
     candidates = [
         Path.cwd() / "qagent" / "server" / "static" / "index.html",
         STATIC_DIR / "index.html",
     ]
     for path in candidates:
         if path.is_file():
-            _INDEX_CACHE = path.read_bytes()
-            return _INDEX_CACHE
+            mtime = path.stat().st_mtime_ns
+            if _INDEX_CACHE is not None and _INDEX_CACHE[0] == mtime:
+                return _INDEX_CACHE[1]
+            _INDEX_CACHE = (mtime, path.read_bytes())
+            return _INDEX_CACHE[1]
     raise FileNotFoundError("缺少 qagent/server/static/index.html，请在仓库根目录运行 qagent serve")
+
+
+def _origin_allowed(headers: dict[str, str]) -> bool:
+    """浏览器写请求的跨站/DNS-rebinding 防护。
+
+    携带 Origin 的请求必须与 Host 同源；curl / 飞书回调等
+    非浏览器客户端不带 Origin，直接放行。
+    """
+    origin = headers.get("Origin")
+    if not origin:
+        return True
+    host = (headers.get("Host") or "").split(":")[0].strip().lower()
+    try:
+        origin_host = (urlparse(origin).hostname or "").lower()
+    except ValueError:
+        return False
+    return bool(origin_host) and origin_host == host
 
 
 def _json(handler: BaseHTTPRequestHandler, code: int, payload: dict) -> None:
@@ -216,6 +234,9 @@ def create_handler(service: QAgentService):
             self.send_error(404)
 
         def do_POST(self):
+            if not _origin_allowed(_headers(self)):
+                _json(self, 403, {"error": "跨站请求被拒绝"})
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/feishu/event":
@@ -307,6 +328,9 @@ def create_handler(service: QAgentService):
             self.send_error(404)
 
         def do_PUT(self):
+            if not _origin_allowed(_headers(self)):
+                _json(self, 403, {"error": "跨站请求被拒绝"})
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             owner = self._auth()
@@ -328,6 +352,9 @@ def create_handler(service: QAgentService):
             self.send_error(404)
 
         def do_DELETE(self):
+            if not _origin_allowed(_headers(self)):
+                _json(self, 403, {"error": "跨站请求被拒绝"})
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             owner = self._auth()
@@ -368,7 +395,10 @@ def create_handler(service: QAgentService):
                 self.end_headers()
                 last = ""
                 while True:
-                    job = service.get_job(job_id)
+                    try:
+                        job = service.get_job(job_id)
+                    except FileNotFoundError:
+                        return  # 任务已被删除，静默结束推送
                     snapshot = json.dumps(job, ensure_ascii=False, sort_keys=True)
                     if snapshot != last:
                         last = snapshot

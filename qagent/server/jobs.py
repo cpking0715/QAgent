@@ -89,6 +89,9 @@ class JobStore:
         self._meta_cache: dict[str, JobMeta] = {}
         # job_id -> (最近日志 deque, logs.txt 行数)
         self._log_state: dict[str, tuple[deque, int]] = {}
+        # job_id -> (文件大小, mtime_ns, 解析后的对话行)：
+        # SSE 每秒读对话，未变化时命中缓存，避免逐客户端全量 IO
+        self._chat_cache: dict[str, tuple[int, int, list[dict]]] = {}
 
     def job_lock(self, job_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -207,6 +210,7 @@ class JobStore:
             self._meta_locks.pop(job_id, None)
             self._meta_cache.pop(job_id, None)
             self._log_state.pop(job_id, None)
+            self._chat_cache.pop(job_id, None)
 
     def list_jobs(self, owner: str | None = None) -> list[JobMeta]:
         # 只做目录级扫描发现新任务，meta 读取走内存缓存
@@ -308,16 +312,22 @@ class JobStore:
         path = self.chat_path(job_id)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
+        self._chat_cache.pop(job_id, None)  # 写后失效，下次读取按新 stat 重建
 
     def load_chat(self, job_id: str, limit: int = 40) -> list[dict[str, str]]:
         path = self.chat_path(job_id)
         if not path.is_file():
             return []
+        stat = path.stat()
+        cached = self._chat_cache.get(job_id)
+        if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+            return cached[2][-limit:]
         rows = [
             json.loads(line)
             for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+        self._chat_cache[job_id] = (stat.st_size, stat.st_mtime_ns, rows)
         return rows[-limit:]
 
     def bind_feishu(self, job_id: str, chat_id: str, user_id: str | None) -> None:
