@@ -35,7 +35,8 @@ def _http_error(code: int) -> urllib.error.HTTPError:
 
 
 def _llm(**kwargs) -> OpenAILLM:
-    params = {"retries": 2, "backoff_seconds": 0}
+    # 重试语义测试走非流式路径（与 stream 默认值无关）
+    params = {"retries": 2, "backoff_seconds": 0, "stream": False}
     params.update(kwargs)
     return OpenAILLM(LLMConfig(**params))
 
