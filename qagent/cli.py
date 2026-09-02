@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from qagent.config import LLMConfig, QAgentConfig, resolve_config
@@ -18,6 +20,14 @@ from qagent.pipeline import (
 )
 from qagent.schema import load_schema
 from qagent.validation import full_validate, validate_cases
+
+
+def _parse_duration(text: str) -> timedelta:
+    match = re.fullmatch(r"(\d+)\s*([dh])", str(text).strip().lower())
+    if not match:
+        raise argparse.ArgumentTypeError(f"时间跨度格式: 30d / 12h（收到 {text!r}）")
+    count, unit = int(match.group(1)), match.group(2)
+    return timedelta(hours=count) if unit == "h" else timedelta(days=count)
 
 
 def _run_validate(config, cases_path: Path, plan_path: Path, risk_path: Path | None) -> int:
@@ -337,6 +347,37 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_jobs(args: argparse.Namespace) -> int:
+    """任务运维：list / prune（服务端 data/jobs 的体积与留存管理）。"""
+    from qagent.server.jobs import JobStore, default_jobs_root
+
+    root = Path(args.jobs_dir) if args.jobs_dir else default_jobs_root()
+    store = JobStore(root)
+    if args.jobs_cmd == "list":
+        metas = store.list_jobs()
+        if args.limit and args.limit > 0:
+            metas = metas[: args.limit]
+        if not metas:
+            print(f"任务目录 {store.root} 下没有任务")
+            return 0
+        print(f"任务目录 {store.root}（共 {len(metas)} 条，按创建时间倒序）")
+        print(f"{'ID':<18} {'状态':<10} {'创建时间':<20} 标题")
+        for m in metas:
+            print(f"{m.id:<18} {m.status:<10} {(m.created_at or '')[:19]:<20} {m.title}")
+        return 0
+
+    # prune：默认 dry-run，--yes 才真正删除，防误操作
+    cutoff = datetime.now(timezone.utc) - args.before
+    removed, freed = store.prune(cutoff, dry_run=not args.yes)
+    head = "已删除" if args.yes else "将删除（dry-run；确认无误后加 --yes 执行）"
+    print(f"{head} {len(removed)} 个任务，可释放 {freed / 1024 / 1024:.1f} MB（截止 {cutoff:%Y-%m-%d %H:%M} UTC）")
+    for job_id in removed[:20]:
+        print(f"  {job_id}")
+    if len(removed) > 20:
+        print(f"  … 共 {len(removed)} 个")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qagent", description="QAgent 测试方案与用例工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -405,6 +446,20 @@ def build_parser() -> argparse.ArgumentParser:
         sub_parser.add_argument("--out", type=Path, help="输出目录")
         sub_parser.set_defaults(func=cmd_pipeline, pipeline_cmd=name)
     p_pipeline.set_defaults(func=cmd_pipeline)
+
+    p_jobs = sub.add_parser("jobs", help="任务运维：列出 / 清理服务端任务")
+    p_jobs.add_argument("--jobs-dir", type=Path, help="任务目录（默认 data/jobs 或环境变量 QAGENT_JOBS_DIR）")
+    p_jobs_sub = p_jobs.add_subparsers(dest="jobs_cmd", required=True)
+    p_jobs_list = p_jobs_sub.add_parser("list", help="列出任务（按创建时间倒序）")
+    p_jobs_list.add_argument("--limit", type=int, default=50, help="最多显示条数（默认 50）")
+    p_jobs_list.set_defaults(func=cmd_jobs, jobs_cmd="list")
+    p_jobs_prune = p_jobs_sub.add_parser(
+        "prune", help="清理早于给定时间跨度的终态任务（默认 dry-run）")
+    p_jobs_prune.add_argument(
+        "--before", type=_parse_duration, default=timedelta(days=30),
+        help="时间跨度，如 30d / 12h（默认 30d）")
+    p_jobs_prune.add_argument("--yes", action="store_true", help="真正执行删除（默认只统计）")
+    p_jobs_prune.set_defaults(func=cmd_jobs, jobs_cmd="prune")
 
     return parser
 

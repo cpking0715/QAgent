@@ -819,6 +819,8 @@ function connectEvents(id) {
   const url = "/api/jobs/" + id + "/events" + (token ? "?token=" + encodeURIComponent(token) : "");
   try { evtSource = new EventSource(url); } catch (e) { timer = setTimeout(() => select(id), 600); return; }
   evtSource.onopen = () => { sseRetry = 0; };
+  // 服务端终态显式 done 帧：双保险关闭（消息里的终态判断仍保留）
+  evtSource.addEventListener("done", () => { closeEvents(); refreshJobs(); });
   evtSource.onmessage = ev => {
     if (current !== id) return;
     let j; try { j = JSON.parse(ev.data); } catch (e) { return; }

@@ -26,3 +26,8 @@ test_requirements:
 chat:
   # 对话修订单次 upsert 的用例上限
   max_cases_per_action: 8
+
+quality:
+  # 脚本兜底占位用例（"按场景执行"stub）占全部用例的最大比例，
+  # 超过视为生成质量问题：校验失败并进入修正循环（批次重生成），而非静默放行
+  stub_ratio_max: 0.2

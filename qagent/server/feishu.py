@@ -27,6 +27,27 @@ _TOKEN_TTL_SECONDS = 90 * 60  # 飞书 token 有效期约 2 小时，提前刷�
 _token_lock = threading.Lock()
 _token_cache: list = [0.0, ""]  # [获取时间(monotonic), token]
 
+# 已处理消息去重：飞书回调超时会重推事件，不去重会重复建任务/重复扣费
+_SEEN_LOCK = threading.Lock()
+_SEEN_MAX = 1000
+_seen_messages: "dict[str, float]" = {}
+
+
+def _message_already_seen(message_id: str) -> bool:
+    if not message_id:
+        return False
+    now = time.monotonic()
+    with _SEEN_LOCK:
+        if message_id in _seen_messages:
+            return True
+        _seen_messages[message_id] = now
+        if len(_seen_messages) > _SEEN_MAX:
+            cutoff = now - 24 * 3600
+            stale = [k for k, ts in _seen_messages.items() if ts < cutoff]
+            for k in stale:
+                _seen_messages.pop(k, None)
+        return False
+
 
 def _https_post(host: str, path: str, body: dict, headers: dict | None = None) -> dict:
     """通过 HTTPS 直连飞书 API，不经过 urllib 避免 SSRF 风险。"""
@@ -125,6 +146,12 @@ def handle_feishu_event(
     message = event.get("message") or {}
     sender = event.get("sender") or {}
     chat_id = str(message.get("chat_id") or "")
+    message_id = str(message.get("message_id") or "")
+    if _message_already_seen(message_id):
+        # 飞书重推的同一事件：静默确认，避免重复建任务/重复对话扣费
+        logger.info("飞书消息重复推送已忽略 message_id=%s", message_id)
+        return {"ok": True, "deduped": True}
+    chat_id = str(message.get("chat_id") or "")
     user_id = str(
         (sender.get("sender_id") or {}).get("open_id")
         or (sender.get("sender_id") or {}).get("user_id")
@@ -140,7 +167,6 @@ def handle_feishu_event(
     if msg_type in {"file", "media"} or content.get("file_key"):
         file_key = str(content.get("file_key") or "")
         file_name = str(content.get("file_name") or "upload.bin")
-        message_id = str(message.get("message_id") or "")
         suffix = Path(file_name).suffix.lower()
         if suffix not in SUPPORTED:
             reply_text(

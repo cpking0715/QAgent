@@ -390,6 +390,41 @@ class JobStore:
         out = self.output_dir(job_id)
         return all((out / name).is_file() for name in RESUME_FROM_MATRIX)
 
+    def prune(
+        self, before: datetime, *, dry_run: bool = False,
+    ) -> tuple[list[str], int]:
+        """清理 created_at 早于 before 的终态任务，返回 (被删 id, 释放字节数)。
+
+        running/revising 一律跳过；dry_run 只统计不动盘。
+        data/jobs 会随上传原件与二进制产物无限增长，运维侧定期执行
+        `qagent jobs prune --before 30d --yes` 控制体积。
+        """
+        removed: list[str] = []
+        freed = 0
+        for meta in self.list_jobs():
+            if meta.status in {"running", "revising"}:
+                continue
+            try:
+                created = datetime.fromisoformat(meta.created_at)
+            except ValueError:
+                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if created >= before:
+                continue
+            try:
+                job_dir = self.job_dir(meta.id)
+                size = sum(
+                    p.stat().st_size for p in job_dir.rglob("*") if p.is_file()
+                )
+                if not dry_run:
+                    self.delete(meta.id)
+            except (RuntimeError, FileNotFoundError, OSError):
+                continue
+            removed.append(meta.id)
+            freed += size
+        return removed, freed
+
     def mark_stale_on_startup(self) -> int:
         """服务重启后把遗留的 running/revising 任务标记为中断（可从产物续跑）。
 

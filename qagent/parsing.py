@@ -225,7 +225,6 @@ ID_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}-\d{3}$")
 # SC 编号唯一正则：文本中查找用 findall，整串校验用 fullmatch。
 # {3,}：编号超 999 时 render 产生 4 位（SC-1000），findall 不能只咬前三位。
 SC_ID_RE = re.compile(r"SC-\d{3,}")
-_SC_IN_TEXT = SC_ID_RE
 _KEEP_RID_RE = re.compile(r"^\s*(R[\w-]*)\s*:")
 _STEP_SPLIT = re.compile(r"(?:^|[\s。；;])\d+[\.、\)]\s*")
 
@@ -257,13 +256,13 @@ def _map_enum(value: object, aliases: dict[str, str], default: str, allowed: set
 
 def case_scenario_ids(case: dict) -> list[str]:
     blob = f"{case.get('id', '')} {case.get('title', '')}"
-    return _SC_IN_TEXT.findall(str(blob))
+    return SC_ID_RE.findall(str(blob))
 
 
 def owned_scenario_ids(case: dict) -> list[str]:
     """一条用例只认主场景，避免标题里顺带出现的 SC-xxx 被当成已覆盖。"""
     title = str(case.get("title") or "")
-    found = _SC_IN_TEXT.findall(title)
+    found = SC_ID_RE.findall(title)
     if found:
         return [found[0]]
     case_id = str(case.get("id") or "")
@@ -371,23 +370,37 @@ def ensure_requirements_have_cases(
 
 
 def render_qa_review_md(rows: list[CoverageRow], cases: list[dict]) -> str:
-    """追溯表只引用已有用例 id，禁止编造或逗号拼接。"""
+    """追溯表只引用已有用例 id，禁止编造或逗号拼接。
+
+    脚本兜底的占位用例（stub）在追溯表中标注 WEAK：结构合法但无实际
+    步骤，属于生成/解析质量痕迹，不应伪装成与真实用例同等的 COVERED。
+    """
     by_sc: dict[str, str] = {}
+    stub_ids: set[str] = set()
     for case in cases:
         case_id = str(case.get("id") or "")
         if not case_id:
             continue
+        if is_stub_case(case):
+            stub_ids.add(case_id)
         for sid in owned_scenario_ids(case):
             by_sc.setdefault(sid, case_id)
     table = [
         "| 场景ID | 对应用例 | 结论 |",
         "|--------|----------|------|",
     ]
-    covered = gap = 0
+    covered = gap = weak = 0
     gap_rows: list[str] = []
+    weak_rows: list[str] = []
     for row in rows:
         case_id = by_sc.get(row.scenario_id)
-        if case_id:
+        if case_id and case_id in stub_ids:
+            table.append(f"| {row.scenario_id} | {case_id} | WEAK |")
+            weak += 1
+            weak_rows.append(
+                f"| {row.scenario_id} 对应用例 {case_id} 为脚本兜底占位 | {row.requirement_id} | P2 | 建议重跑该场景用例 |"
+            )
+        elif case_id:
             table.append(f"| {row.scenario_id} | {case_id} | COVERED |")
             covered += 1
         else:
@@ -395,6 +408,12 @@ def render_qa_review_md(rows: list[CoverageRow], cases: list[dict]) -> str:
             gap += 1
             gap_rows.append(f"| {row.scenario_id} 无对应用例 | {row.requirement_id} | P1 | 补一条对应该行的用例 |")
     gap_body = "\n".join(gap_rows) if gap_rows else "| 无 | | | |"
+    weak_body = "\n".join(weak_rows) if weak_rows else "| 无 | | | |"
+    total_cases = len([c for c in cases if c.get("id")])
+    stub_total = len(stub_ids)
+    ratio_note = (
+        f"，占比 {stub_case_ratio(cases):.0%}" if total_cases else ""
+    )
     return (
         "# QA Review\n\n"
         "> 校验脚本只解析「## 1. 追溯表」后的第一张表，列名不可改。\n\n"
@@ -410,7 +429,9 @@ def render_qa_review_md(rows: list[CoverageRow], cases: list[dict]) -> str:
         "| 无 | | |\n\n"
         "## 4. 评审摘要\n\n"
         f"- 矩阵行数：{len(rows)}\n"
-        f"- COVERED：{covered}；GAP：{gap}；WEAK：0\n"
+        f"- COVERED：{covered}；GAP：{gap}；WEAK：{weak}\n"
+        f"- 脚本兜底用例：{stub_total} 条{ratio_note}"
+        "（「按场景执行」占位，建议对相关场景重跑生成）\n"
     )
 
 
@@ -495,6 +516,25 @@ def rekey_cases_by_scenario(cases: list[dict]) -> list[dict]:
         if sids:
             case["id"] = f"TC-SC-{sids[0].split('-', 1)[1]}"
     return cases
+
+
+STUB_STEP_PREFIX = "按场景执行："
+
+
+def is_stub_case(case: dict) -> bool:
+    """脚本兜底生成的占位用例（矩阵行没等到 LLM 用例时的 fallback）。
+
+    这类用例结构合法但无实际步骤，是批次解析/生成失败的痕迹，
+    质量护栏与 QA Review 需要把它们与真实用例区分开。
+    """
+    steps = case.get("steps") or []
+    return len(steps) == 1 and str(steps[0]).startswith(STUB_STEP_PREFIX)
+
+
+def stub_case_ratio(cases: list[dict]) -> float:
+    if not cases:
+        return 0.0
+    return sum(1 for c in cases if is_stub_case(c)) / len(cases)
 
 
 def case_sort_key(case: dict) -> tuple:

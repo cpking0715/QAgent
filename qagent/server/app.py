@@ -439,6 +439,10 @@ def create_handler(service: QAgentService):
                         self.wfile.write(f"data: {snapshot}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     if job.get("status") in _TERMINAL_STATUSES:
+                        # 显式 done 帧（载荷为最终快照）：第三方 EventSource 客户端
+                        # 靠它感知流结束，不再依赖"服务端断开→自动重连→再断开"的私有约定
+                        self.wfile.write(f"event: done\ndata: {snapshot}\n\n".encode("utf-8"))
+                        self.wfile.flush()
                         break
                     now = time.monotonic()
                     if now - last_ping >= SSE_PING_SECONDS:

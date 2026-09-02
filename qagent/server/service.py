@@ -243,6 +243,7 @@ class QAgentService:
 
     def start_run(
         self, job_id: str, from_step: str = "requirements", stop_after: str | None = None,
+        allow_revising: bool = False,
     ) -> dict:
         if from_step not in self._VALID_FROM:
             raise ValueError(f"无效起点: {from_step}（可选: {sorted(self._VALID_FROM)}）")
@@ -250,10 +251,11 @@ class QAgentService:
             raise ValueError(f"无效停止点: {stop_after}（可选: {sorted(STOP_POINTS)}）")
         # 状态检查与置 running 必须在 job_lock 内完成：否则两个并发 run 请求
         # 都能读到非运行态，第二个会在第一个跑完后把任务完整重跑一遍
+        busy = {"running"} if allow_revising else {"running", "revising"}
         lock = self.store.job_lock(job_id)
         with lock:
             meta = self.store.load(job_id)
-            if meta.status in {"running", "revising"}:
+            if meta.status in busy:
                 raise RuntimeError("任务正在运行")
             if from_step == "testcases" and not self.store.can_resume_from_matrix(job_id):
                 raise RuntimeError("尚未生成覆盖矩阵，不能只跑矩阵后")
@@ -648,30 +650,47 @@ class QAgentService:
                 raise RuntimeError("正在回复上一条消息")
             prev_status = meta.status if meta.status in {"failed", "cancelled"} else "ready"
             self.store.update(job_id, lambda m: setattr(m, "status", "revising"))
-            result = self._chat_locked(job_id, text, persist_user=True, prev_status=prev_status)
-        if result.get("rerun"):
+            # 与 _run_chat 同理：确认要重跑时不写瞬变终态
+            result = self._chat_locked(job_id, text, persist_user=True, finalize=False)
+            rerun = result.get("rerun")
+        if rerun:
             # 分段工作流：范围确认后先只生成测试需求
-            stop = "test_requirements" if result["rerun"] == "requirements" else None
-            return {**result, "job": self.start_run(job_id, result["rerun"], stop_after=stop)}
+            stop = "test_requirements" if rerun == "requirements" else None
+            try:
+                job = self.start_run(job_id, rerun, stop_after=stop, allow_revising=True)
+            except (RuntimeError, ValueError) as exc:
+                self.store.append_chat(job_id, "assistant", f"重跑未启动：{exc}")
+                logger.warning("任务 %s 对话后重跑失败: %s", job_id, exc)
+                self._finalize_chat(job_id, prev_status)
+                job = self.get_job(job_id)
+            return {**result, "job": job}
+        self._finalize_chat(job_id, prev_status)
         return {**result, "job": self.get_job(job_id)}
 
     def _run_chat(self, job_id: str, message: str, prev_status: str = "ready") -> None:
         lock = self.store.job_lock(job_id)
         with lock:
-            result = self._chat_locked(job_id, message, persist_user=False, prev_status=prev_status)
-        if result.get("rerun"):
+            # 确认要触发重跑时先不写终态：revising → running 无缝衔接，
+            # 避免出现"ready 且无产物"的瞬变终态（SSE 会据此提前断流）
+            result = self._chat_locked(job_id, message, persist_user=False, finalize=False)
+            rerun = result.get("rerun")
+        if rerun:
+            # start_run 自带加锁，必须在本线程持锁范围外调用（job_lock 不可重入）
             try:
                 # 分段工作流：范围确认后先只生成测试需求，人工确认后再继续
-                stop = "test_requirements" if result["rerun"] == "requirements" else None
-                self.start_run(job_id, result["rerun"], stop_after=stop)
+                stop = "test_requirements" if rerun == "requirements" else None
+                self.start_run(job_id, rerun, stop_after=stop, allow_revising=True)
+                return
             except (RuntimeError, ValueError) as exc:
                 # 重跑没起来必须让用户在对话流里看到原因，而不是只进服务端日志
                 msg = f"重跑未启动：{exc}"
                 self.store.append_chat(job_id, "assistant", msg)
                 logger.warning("任务 %s 对话后重跑失败: %s", job_id, exc)
+        self._finalize_chat(job_id, prev_status)
 
     def _chat_locked(
-        self, job_id: str, message: str, persist_user: bool, prev_status: str = "ready",
+        self, job_id: str, message: str, persist_user: bool,
+        prev_status: str = "ready", finalize: bool = True,
     ) -> dict:
         if self.store.load(job_id).cancel_requested:
             def _cancelled(m) -> None:
@@ -697,7 +716,11 @@ class QAgentService:
             self.store.append_chat(job_id, "assistant", f"回复失败：{exc}")
             result = {"ok": False, "reply": str(exc), "notes": [], "rerun": None}
         self.store.refresh_artifacts(job_id)
+        if finalize:
+            self._finalize_chat(job_id, prev_status)
+        return result
 
+    def _finalize_chat(self, job_id: str, prev_status: str) -> None:
         def _finalize(m) -> None:
             if m.status == "revising":
                 if m.cancel_requested:
@@ -708,7 +731,6 @@ class QAgentService:
                     m.status = "uploaded" if m.awaiting_scope else prev_status
 
         self.store.update(job_id, _finalize)
-        return result
 
     def artifact_path(self, job_id: str, name: str) -> Path:
         safe = Path(name).name

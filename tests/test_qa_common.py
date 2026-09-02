@@ -196,7 +196,9 @@ def test_fill_missing_and_script_review():
     assert [c["id"] for c in filled] == ["TC-A-001", "TC-SC-002"]
     review = render_qa_review_md(rows, filled)
     assert "| SC-001 | TC-A-001 | COVERED |" in review
-    assert "| SC-002 | TC-SC-002 | COVERED |" in review
+    # 脚本兜底的占位用例标注 WEAK，不再伪装成 COVERED（质量可见性）
+    assert "| SC-002 | TC-SC-002 | WEAK |" in review
+    assert "脚本兜底用例：1 条" in review
     assert "GAP" not in review.split("## 1.")[1].split("## 2.")[0]
 
 

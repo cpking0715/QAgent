@@ -27,6 +27,7 @@ from qagent.parsing import (
     SC_ID_RE,
     CoverageRow,
     case_sort_key,
+    is_stub_case,
     merge_cases,
     parse_cases,
     parse_cases_text,
@@ -47,6 +48,7 @@ from qagent.parsing import (
     render_testcases_md,
 )
 from qagent.pipeline import STEP_ORDER, PipelineStep, init_pipeline, mark_step
+from qagent.rules import load_rules
 from qagent.schema import load_schema
 from qagent.validation import (
     full_validate,
@@ -156,6 +158,9 @@ class _FlowState:
     existing_cases: list = field(default_factory=list)
     cases_content: str = ""
     review_content: str = ""
+    # 本次运行是否实际生成过用例批次（复用已有 testcases.md 时为 False）：
+    # 质量硬门禁只约束生成路径，用户自带产物只出 WARNING
+    cases_generated: bool = False
 
 
 # 续跑：上游产物 key → _FlowState 属性名
@@ -166,7 +171,6 @@ _STATE_ATTR = {
     "coverage_matrix": "matrix",
 }
 _RESUME_KEYS = ["test_requirements", "test_plan", "risk", "coverage_matrix"]
-_START_CHOICES = set(_STATE_ATTR) | {"requirements", "auto"}
 # 续跑执行顺序：起点之后（含起点）的生成步骤依次执行
 _EXEC_ORDER = ["test_requirements", "test_plan", "risk", "coverage_matrix", "testcases"]
 
@@ -252,6 +256,12 @@ class QAgentRunner:
         added = len(cases) - before
         if added > 0:
             self._log(f"  脚本补齐 {added} 条用例（批次缺失或需求未挂上）")
+        stubs = sum(1 for c in cases if is_stub_case(c))
+        if stubs:
+            self._log(
+                f"  质量提示：{stubs}/{len(cases)} 条为脚本兜底占位"
+                f"（占比 {stubs / len(cases):.0%}，超过阈值将触发修正循环）"
+            )
         return cases
 
     def _write_cases(self, cases: list[dict]) -> str:
@@ -766,6 +776,7 @@ class QAgentRunner:
         incoming = self._generate_case_batches(
             rows_to_gen, state.treq, state.plan, state.risk,
         )
+        state.cases_generated = True
         state.cases = self._finalize_cases(
             merge_cases(state.existing_cases, incoming), state.matrix_rows,
         )
@@ -789,6 +800,35 @@ class QAgentRunner:
         mark_step(self.config, step)
         result.steps_completed.append("qa_review")
 
+    def _stub_gate_errors(self, state: _FlowState) -> list[str]:
+        """质量硬门禁：仅约束"本次生成"的用例。
+
+        占位用例占比超阈值说明批次解析/生成大面积失败，静默放行会把
+        劣化交付物伪装成成功。错误信息携带 SC 编号，_repair_cases 会
+        据此定向重生成这些场景。复用用户自带产物的任务不进此门禁
+        （validate 层已有 WARNING 可见性）。
+        """
+        if not state.cases_generated or not state.cases:
+            return []
+        try:
+            stub_max = load_rules(self.config.rules_path).stub_ratio_max
+        except (OSError, ValueError):
+            stub_max = 0.2
+        stubs = [c for c in state.cases if is_stub_case(c)]
+        if not stubs or len(stubs) / len(state.cases) <= stub_max:
+            return []
+        sc_ids = sorted({
+            sid
+            for case in stubs
+            for sid in SC_ID_RE.findall(f"{case.get('id', '')} {case.get('title', '')}")
+        })
+        listed = "、".join(sc_ids[:12]) + ("…" if len(sc_ids) > 12 else "")
+        return [
+            f"脚本兜底占位用例 {len(stubs)}/{len(state.cases)} 条"
+            f"（占比 {len(stubs) / len(state.cases):.0%} > {stub_max:.0%}），"
+            f"需重生成场景：{listed or '见 QA Review WEAK 行'}"
+        ]
+
     def _step_validate(self, state: _FlowState, result: RunResult) -> bool:
         step = PipelineStep.VALIDATE
         n = self._stepno(step)
@@ -799,6 +839,7 @@ class QAgentRunner:
                 f"Step {n}/{_total} 校验（第 {attempt}/{self.config.retry_limit} 次）...",
             )
             errors, warnings = self._full_validate()
+            errors += self._stub_gate_errors(state)
             for w in warnings:
                 self._log(f"WARNING: {w}")
             if errors:
@@ -807,6 +848,7 @@ class QAgentRunner:
                 state.cases_content = self._write_cases(state.cases)
                 state.review_content = self._write_review(state.matrix_rows, state.cases)
                 errors, warnings = self._full_validate()
+                errors += self._stub_gate_errors(state)
                 for w in warnings:
                     self._log(f"WARNING: {w}")
             if not errors:

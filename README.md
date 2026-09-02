@@ -205,6 +205,10 @@ python -m qagent.skills_gen --check    # CI 校验是否同步
 
 长需求想省 token：在 `qagent.yaml` 里设 `prompt_context_mode: sliced`，批次 prompt 会按预算截断上下文、只携带本批 R 条目（默认 `full` 携带全文，行为与历史一致；预算可用 `prompt_treq_budget` / `prompt_plan_budget` / `prompt_risk_budget` 微调）。
 
+`full` 模式自带护栏：三份上游产物合计超过 `prompt_full_max_chars`（默认 120000 字符）时自动降级 sliced——超模型上下文的请求会以网关 400 整批失败，自动降级比硬失败好。截断沿 Markdown 章节边界进行，所有章节标题都会保留。
+
+**质量护栏**：批次解析/生成失败时由脚本补齐的占位用例（"按场景执行"）会在 QA Review 中标注 `WEAK` 并计入"脚本兜底用例"统计；生成路径上占位占比超过 `templates/rules.yaml` 的 `quality.stub_ratio_max`（默认 20%）即视为校验失败，自动进入修正循环重生成相关场景，不再静默放行劣化交付物。
+
 `qagent.local.yaml` 已在 `.gitignore` 中。
 
 ### 方式 3：环境变量
@@ -455,6 +459,18 @@ qagent export output/testcases.md --out output/testcases.xlsx --plan output/test
 python scripts/validate_cases.py output/testcases.md --plan output/test-plan.md
 python scripts/export_xlsx.py output/testcases.md --out output/testcases.xlsx --plan output/test-plan.md
 ```
+
+### 任务运维（Web 服务模式）
+
+`data/jobs/` 会随上传原件与二进制产物持续增长，定期清理：
+
+```bash
+qagent jobs list                        # 列出任务（按创建时间倒序，--limit 控制）
+qagent jobs prune --before 30d          # 预览将清理的任务（默认 dry-run）
+qagent jobs prune --before 30d --yes    # 真正删除（运行中任务一律跳过）
+```
+
+任务目录可用 `--jobs-dir` 或环境变量 `QAGENT_JOBS_DIR` 指定。
 
 ---
 

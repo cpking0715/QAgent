@@ -7,7 +7,6 @@ from qagent.agent.prompts import (
     build_coverage_matrix_prompt,
     build_fix_matrix_prompt,
     build_fix_prompt,
-    build_qa_review_prompt,
     build_test_plan_prompt,
     build_testcases_prompt,
 )
@@ -314,8 +313,6 @@ def test_prompt_markers_and_signatures():
     assert "覆盖契约" in user_m
     _, user_fix_m = build_fix_matrix_prompt("matrix", ["SC-001 类别非法"], "plan", cfg)
     assert "coverage-matrix.md" in user_fix_m
-    _, user_r = build_qa_review_prompt("matrix", "cases", "plan", "risk", cfg)
-    assert "生成完整的 qa-review.md" in user_r
     _, user_plan = build_test_plan_prompt("treq", "src", cfg)
     assert "### 5.1 测试层级" in user_plan
     _, user_tc = build_testcases_prompt("treq", "plan", "risk", "matrix", cfg)

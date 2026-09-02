@@ -86,26 +86,26 @@
 
 ---
 
-## 3. 遗留问题（本次未实施，按优先级排序）
+## 3. 遗留问题（按优先级排序）
 
 ### P1（建议下一迭代完成）
 
-1. **Web chat 同步阻塞模型**：`POST /chat` 服务端同步等 LLM，代理超时后 UI 与后端状态分叉（重发被 400 拒绝形成死锁）。建议 chat 全面后台化（像 review 一样返回 revising + SSE 跟进），飞书路径单独保留同步语义。
-2. **上下文护栏**：默认 `full` 模式无总长度检查，超模型窗口直接全批失败；`sliced` 模式头部截断有系统性偏置（plan 后半章节被丢弃）。建议按 token 估算自动降级 + 按章节边界截断。
-3. **stub 质量护栏**：解析失败批次退化为占位用例后 `success=True` 不可见。建议 stub 占比超阈值（如 20%）视为校验失败进修正循环，并在 qa-review.md 标注低置信度场景。
+1. ~~**Web chat 同步阻塞模型**~~ → **已修复**（2026-09-02 第二迭代）：Web chat 本就走异步 `start_chat`；本迭代进一步消除了"chat 终态 → start_run"之间的瞬变终态（SSE 曾会据此提前断流，e2e 复现），`revising → running` 现已无缝衔接；飞书同步路径保留（补 message_id 去重防重推重复消费）。
+2. ~~**上下文护栏**~~ → **已修复**（第二迭代）：`full` 模式合计超 `prompt_full_max_chars`（默认 120k 字符）自动降级 sliced；`_bounded` 改为章节边界截断（先预留全部章节标题，再分配正文预算），消除"后半章节被系统性丢弃"的偏置。
+3. ~~**stub 质量护栏**~~ → **已修复**（第二迭代）：QA Review 对占位用例标注 `WEAK` 并统计占比；生成路径占比超 `quality.stub_ratio_max`（rules.yaml，默认 20%）即校验失败进修正循环（错误携带 SC 编号，定向重生成）；复用用户自带产物的任务只出 WARNING 不拦截。
 4. **IDOR/权限模型**：owner 仅用于列表过滤，知道 job id 即可读写删。单口令共享池是明确的取舍，但建议至少提供"任务级只读分享"能力。
 
 ### P2（择机）
 
-5. 任务列表无分页/搜索，目录全量扫描（上千任务后线性变慢）；
-6. `data/jobs` 无保留策略/归档 CLI，磁盘无限增长；
+5. 任务列表 API 无分页/搜索，目录全量扫描（上千任务后线性变慢）——**清理 CLI 已就位**（`qagent jobs list/prune`，第二迭代），API 分页待做；
+6. ~~`data/jobs` 无保留策略~~ → **已修复**：`qagent jobs prune --before 30d [--yes]`（默认 dry-run，运行中任务跳过）；
 7. chat.jsonl 无限增长且 stat 变更即全量重读；
-8. `parsing.py`（~880 行）职责过载，`infer_requirement_ref` 硬编码业务关键词（卡证/票据/模板…）应移入 rules.yaml；
-9. `runner.py` 五张平行顺序表（`_STATE_ATTR/_RESUME_KEYS/_EXEC_ORDER/_UPSTREAM_NEEDS/_UPSTREAM_PATHS`）应合并为单表驱动的 `StepSpec`；
-10. 死代码清理：`build_qa_review_prompt`、`merge_documents_legacy`、`_START_CHOICES` 等；
+8. `parsing.py` 职责过载，`infer_requirement_ref` 硬编码业务关键词应移入 rules.yaml；
+9. `runner.py` 五张平行顺序表应合并为单表驱动的 `StepSpec`；
+10. ~~死代码清理~~ → **已完成**：`build_qa_review_prompt`、`merge_documents_legacy`、`_START_CHOICES`、`_SC_IN_TEXT` 已移除；
 11. xmind 仅 XMind 2020+ 格式（XMind 8 不兼容），可考虑 OPML 兜底；
 12. `_PERF_HINTS`/文档关键词启发式换业务域即失准，配置化；
-13. SSE 终态无显式 `event: done` 帧，第三方客户端会陷入重连循环；
+13. ~~SSE 终态无显式 `event: done` 帧~~ → **已修复**（第二迭代）：终态发送 `event: done`（载荷为最终快照），第三方客户端不再陷入重连循环；
 14. 前端 `STEPS`/`ART_LABELS` 与后端双份硬编码，建议 job payload 下发元数据。
 
 ---
@@ -135,9 +135,23 @@
 
 | 项 | 结果 |
 |---|---|
-| `python3 -m pytest`（两轮） | **187 passed**（基线 163 例含 1 竞态失败 → 修复后 187 例全绿） |
+| `python3 -m pytest`（多轮） | 第一迭代后 187 例全绿；第二迭代后 **200 例全绿**（新增 tests/test_quality_guards.py 13 例） |
 | `python3 -m qagent.skills_gen --check` | 通过（SKILL.md 与 templates 同步） |
 | 前端内联 JS `node --check` | 语法通过 |
-| 浏览器冒烟 | 见提交说明（暗色主题三区布局 / 上传 / IME / SSE） |
+| 浏览器冒烟 | 上传/范围确认/失败可见性/抽屉预览/删除 404 兜底/移动端导航 全部符合预期（第一迭代） |
 
-> 修复涉及文件：`qagent/agent/{llm,runner,prompts}.py`、`qagent/{parsing,ingest,cli}.py`、`qagent/server/{app,service,jobs,feishu}.py`、`qagent/server/static/index.html`、`tests/{test_hardening.py,test_concurrency.py,test_phase4.py}`。
+## 6. 第二迭代记录（2026-09-02，同日跟进）
+
+按"近期路线图"完成，回归测试见 `tests/test_quality_guards.py`：
+
+| 主题 | 内容 |
+|---|---|
+| 质量护栏 | stub 判定（`is_stub_case`）+ QA Review `WEAK` 标注与占比统计；生成路径超阈值（rules.yaml `quality.stub_ratio_max`，默认 20%）→ 硬门禁进修正循环（错误含 SC 编号定向重生成）；复用路径仅 WARNING——"全套产物复用零 LLM"的产品保证不被破坏 |
+| 上下文护栏 | `full` 模式超 `prompt_full_max_chars`（默认 120k）自动降级 sliced；`_bounded` 章节边界截断（标题全保留）；test-plan prompt 的 `[:8000]` 静默截断改为带标注的 `_bounded` |
+| chat→重跑竞态 | 消除"chat 终态(ready 无产物) → start_run(running)"瞬变：确认重跑时跳过 chat 终态写入，`start_run(allow_revising=True)` 接管（e2e 曾稳定复现 SSE 提前断流） |
+| 飞书去重 | message_id 内存去重（LRU 1000/24h），重推事件不再重复建任务/扣费 |
+| SSE done 帧 | 终态发送 `event: done`（载荷为最终快照），前端双保险监听 |
+| 任务运维 | `qagent jobs list/prune`（默认 dry-run，运行中跳过，统计释放空间） |
+| 死代码 | 移除 `build_qa_review_prompt`（连同其测试）、`merge_documents_legacy`、`_START_CHOICES`、`_SC_IN_TEXT` |
+
+> 第二迭代涉及文件：`qagent/agent/{prompts,runner}.py`、`qagent/{parsing,validation,rules,config,cli}.py`、`qagent/server/{service,app,feishu,jobs}.py`、`qagent/server/static/index.html`、`templates/rules.yaml`、`qagent.yaml`、`skills/qa-orchestrator/templates/rules.yaml`、`tests/`。

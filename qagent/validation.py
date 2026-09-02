@@ -15,13 +15,16 @@ from qagent.parsing import (
     CoverageRow,
     ReviewTraceRow,
     RiskItem,
+    is_stub_case,
     parse_cases,
     parse_coverage_matrix,
     parse_requirement_ids,
     parse_review_trace,
     parse_risks,
     ref_ids,
+    stub_case_ratio,
 )
+from qagent.rules import load_rules
 from qagent.schema import TestcaseSchema, load_schema
 
 MATRIX_CATEGORIES = {"Happy", "Boundary", "Negative", "Security", "State", "Concurrency"}
@@ -173,6 +176,22 @@ def validate_cases(
             errors.append(message)
         else:
             warnings.append(message)
+
+    # 质量可见性：脚本兜底占位用例（"按场景执行"stub）占比超阈值时告警。
+    # 这里只做 WARNING（CLI check / 复用已有产物的任务不因此失败）；
+    # 流水线对"本次生成"的用例另有硬门禁（runner._step_validate）
+    if cases:
+        try:
+            stub_max = load_rules(config.rules_path if config else None).stub_ratio_max
+        except (OSError, ValueError):
+            stub_max = 0.2
+        ratio = stub_case_ratio(cases)
+        if ratio > stub_max:
+            warnings.append(
+                f"脚本兜底占位用例占比 {ratio:.0%} 超过阈值 {stub_max:.0%}"
+                f"（{sum(1 for c in cases if is_stub_case(c))} 条），"
+                "多为批次解析/生成失败所致，建议重跑相关场景"
+            )
 
     return errors, warnings
 

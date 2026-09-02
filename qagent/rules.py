@@ -25,6 +25,7 @@ class QARules:
     checklist_rows_simple: int
     checklist_rows_complex: int
     chat_max_cases_per_action: int
+    stub_ratio_max: float
 
     def case_count_rule(self) -> str:
         """渲染进 prompt / SKILL.md 的数量规则：覆盖优先，区间仅作参考。"""
@@ -59,6 +60,7 @@ def load_rules(path: Path | None = None) -> QARules:
     cc = raw.get("case_count") or {}
     tr = raw.get("test_requirements") or {}
     chat = raw.get("chat") or {}
+    quality = raw.get("quality") or {}
 
     def _range(value: object, fallback: tuple[int, int]) -> tuple[int, int]:
         if isinstance(value, (list, tuple)) and len(value) == 2:
@@ -74,4 +76,5 @@ def load_rules(path: Path | None = None) -> QARules:
         checklist_rows_simple=int(tr.get("checklist_rows_simple") or 8),
         checklist_rows_complex=int(tr.get("checklist_rows_complex") or 25),
         chat_max_cases_per_action=int(chat.get("max_cases_per_action") or 8),
+        stub_ratio_max=float(quality.get("stub_ratio_max") or 0.2),
     )

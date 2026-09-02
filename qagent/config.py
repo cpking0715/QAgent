@@ -111,6 +111,9 @@ class QAgentConfig:
     prompt_treq_budget: int = 6000
     prompt_plan_budget: int = 3000
     prompt_risk_budget: int = 3000
+    # full 模式护栏：三份上游产物合计字符数超过该值时自动降级 sliced，
+    # 避免超模型上下文导致网关 400 整批失败。0 表示不启用。
+    prompt_full_max_chars: int = 120000
 
     @property
     def rules_path(self) -> Path:
@@ -282,4 +285,5 @@ def resolve_config(
         prompt_treq_budget=int(merged.get("prompt_treq_budget", 6000)),
         prompt_plan_budget=int(merged.get("prompt_plan_budget", 3000)),
         prompt_risk_budget=int(merged.get("prompt_risk_budget", 3000)),
+        prompt_full_max_chars=int(merged.get("prompt_full_max_chars", 120000)),
     )

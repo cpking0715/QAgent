@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -11,6 +12,8 @@ from qagent.config import QAgentConfig
 from qagent.parsing import filter_requirements_block
 from qagent.rules import load_rules
 from qagent.schema import TestcaseSchema, load_schema
+
+logger = logging.getLogger("qagent.agent.prompts")
 
 SYSTEM = """你是 QAgent，资深 QA 测试设计专家 Agent。
 
@@ -138,8 +141,8 @@ def build_test_plan_prompt(
 --- test-requirements.md（主要依据）---
 {test_requirements_text}
 
---- PRD/设计文档摘要（补充细节，前 8000 字）---
-{source_text[:8000]}
+--- PRD/设计文档摘要（补充细节，超预算时按章节截断）---
+{_bounded(source_text, 8000)}
 
 模板（替换 {{...}}，保留全部章节）：
 {template}
@@ -221,10 +224,45 @@ def _quality_guide(config: QAgentConfig) -> str:
 
 
 def _bounded(text: str, budget: int) -> str:
+    """按预算截断，优先沿 Markdown 章节边界切。
+
+    纯头部截断会系统性丢掉文档后半章节（设计技术/准则常在最后）。
+    这里先为"全部章节标题"预留预算（标题便宜，保住目录结构），
+    剩余预算按章节顺序分配正文：装得下整章保留，装不下截尾部并标注。
+    """
     text = text or ""
     if len(text) <= budget:
         return text
-    return text[:budget] + "\n…（已按预算截断，完整内容见产物文件）"
+    marker = "\n…（已按预算截断，完整内容见产物文件）"
+    skip_note = "（本章因预算省略）"
+    cut_note = "…（本章超预算截断）"
+    chunks = re.split(r"(?m)^(#{1,6}[^\n]*)$", text)
+    if len(chunks) == 1:  # 无章节结构：退化为头部截断
+        return text[: max(0, budget - len(marker))] + marker
+    sections = [
+        (chunks[i], chunks[i + 1] if i + 1 < len(chunks) else "")
+        for i in range(1, len(chunks), 2)
+    ]
+    reserved = sum(len(header) + len(skip_note) for header, _ in sections)
+    if reserved + len(marker) >= budget:
+        # 标题都放不下：退化为头部截断
+        return text[: max(0, budget - len(marker))] + marker
+    pre = chunks[0]
+    body_room = budget - len(marker) - reserved - len(pre)
+    if body_room < 0:
+        pre = pre[: max(0, len(pre) + body_room)]
+        body_room = 0
+    out: list[str] = [pre]
+    for header, body in sections:
+        if len(body) <= body_room:
+            out.append(header + body)
+            body_room -= len(body)
+        elif body_room > len(cut_note):
+            out.append(header + body[: body_room - len(cut_note)] + cut_note)
+            body_room = 0
+        else:
+            out.append(header + skip_note)
+    return "".join(out) + marker
 
 
 def _batch_context(
@@ -236,12 +274,22 @@ def _batch_context(
 ) -> tuple[str, str, str]:
     """批次 prompt 上下文裁剪。
 
-    full（默认，与历史行为一致）：携带上游产物全文；
+    full（默认，与历史行为一致）：携带上游产物全文；但三份文档合计超过
+            prompt_full_max_chars 时自动降级 sliced——超模型上下文的请求
+            会以网关 400（不可重试）整批失败，自动降级比硬失败好。
     sliced：plan 的 requirements 块只保留本批 R，三份文档按字符预算截断，
             降低批次数带来的 token 线性放大。
     """
     if config.prompt_context_mode != "sliced":
-        return treq, plan, risk
+        total = len(treq or "") + len(plan or "") + len(risk or "")
+        limit = config.prompt_full_max_chars
+        if limit and total > limit:
+            logger.warning(
+                "full 模式上下文 %d 字符超过上限 %d，本批自动降级 sliced",
+                total, limit,
+            )
+        else:
+            return treq, plan, risk
     if requirement_ids:
         plan = filter_requirements_block(plan, requirement_ids)
     return (
@@ -341,39 +389,6 @@ def build_fix_matrix_prompt(
 {template}
 
 只输出修正后的全文。不要删减合法 SC 来规避错误，应补行或改非法字段。
-"""
-    return SYSTEM, user
-
-
-def build_qa_review_prompt(
-    matrix_text: str,
-    testcases_text: str,
-    test_plan_text: str,
-    risk_text: str,
-    config: QAgentConfig,
-) -> tuple[str, str]:
-    template = _read(config.templates_dir / "qa-review.md")
-    user = f"""请生成完整的 qa-review.md。
-
-追溯表必须包含矩阵中每一个 SC。结论仅 COVERED / GAP / DUPLICATE / WEAK。
-COVERED/DUPLICATE/WEAK 的对应用例必须是 testcases.md 中真实 id；GAP 写 —。
-
---- coverage-matrix.md ---
-{matrix_text}
-
---- testcases.md ---
-{testcases_text}
-
---- test-plan.md ---
-{test_plan_text}
-
---- risk.md ---
-{risk_text}
-
-模板：
-{template}
-
-只输出 qa-review.md 正文。
 """
     return SYSTEM, user
 

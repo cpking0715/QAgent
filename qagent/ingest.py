@@ -207,8 +207,3 @@ def ingest(
         test_requirements_paths=test_paths,
         compiled_path=compiled_path,
     )
-
-
-# 向后兼容
-def merge_documents_legacy(paths: list[Path]) -> str:
-    return merge_documents(paths)
