@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+from qagent.ingest import SUPPORTED
 from qagent.server.service import QAgentService
 
 logger = logging.getLogger("qagent.server.feishu")
@@ -105,7 +108,9 @@ def handle_feishu_event(
 ) -> dict[str, Any]:
     expected = os.environ.get("FEISHU_VERIFICATION_TOKEN", "").strip()
     token = str(payload.get("token") or payload.get("header", {}).get("token") or "")
-    if expected and token and token != expected:
+    # 配置了校验 token 时，缺失或不匹配都拒绝（常量时间比较）。
+    # 旧写法 `if expected and token and token != expected` 允许不带 token 直接通过。
+    if expected and not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         return {"error": "verification token mismatch"}
 
     if payload.get("type") == "url_verification" or payload.get("challenge"):
@@ -136,7 +141,18 @@ def handle_feishu_event(
         file_key = str(content.get("file_key") or "")
         file_name = str(content.get("file_name") or "upload.bin")
         message_id = str(message.get("message_id") or "")
+        suffix = Path(file_name).suffix.lower()
+        if suffix not in SUPPORTED:
+            reply_text(
+                chat_id,
+                f"暂不支持「{file_name}」（{'该类型' if not suffix else suffix}），"
+                "请发送 md / txt / pdf / docx 文档。",
+            )
+            return {"ok": True, "ignored": "unsupported_file_type"}
         data = download_message_file(message_id, file_key)
+        if not data:
+            reply_text(chat_id, "文件内容为空，请重新发送。")
+            return {"ok": True, "ignored": "empty_file"}
         job = service.create_job(user_id, [(file_name, data)], title=file_name)
         service.store.bind_feishu(job["id"], chat_id, user_id)
         if job.get("awaiting_scope"):

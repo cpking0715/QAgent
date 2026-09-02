@@ -139,7 +139,8 @@ def test_legacy_meta_logs_migrated_to_file(tmp_path):
     assert text.count("\n") == 2
 
 
-def test_list_jobs_skips_corrupt_meta_without_crash(tmp_path):
+def test_list_jobs_recovers_corrupt_meta_without_crash(tmp_path):
+    """坏 meta（断电半写）不再让任务消失：隔离备份后以 failed 重建，可见可删。"""
     root = tmp_path / "jobs"
     store = JobStore(root)
     good = store.create(title="good")
@@ -147,7 +148,15 @@ def test_list_jobs_skips_corrupt_meta_without_crash(tmp_path):
     bad_dir.mkdir()
     (bad_dir / "meta.json").write_text("{broken json", encoding="utf-8")
     jobs = store.list_jobs()
-    assert [m.id for m in jobs] == [good.id]
+    ids = [m.id for m in jobs]
+    assert set(ids) == {good.id, "0bad0bad0bad0bad"}
+    bad = next(m for m in jobs if m.id == "0bad0bad0bad0bad")
+    assert bad.status == "failed"
+    assert bad.error and "损坏" in bad.error[0]
+    # 原始坏文件被隔离保留，meta.json 可再次正常读取
+    assert (bad_dir / "meta.json.corrupt").is_file()
+    reloaded = store.load("0bad0bad0bad0bad")
+    assert reloaded.status == "failed"
 
 
 def test_start_run_resets_logs_and_error(tmp_path):

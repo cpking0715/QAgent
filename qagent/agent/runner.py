@@ -26,6 +26,7 @@ from qagent.exporters import export_cases_xlsx
 from qagent.parsing import (
     SC_ID_RE,
     CoverageRow,
+    case_sort_key,
     merge_cases,
     parse_cases,
     parse_cases_text,
@@ -41,6 +42,7 @@ from qagent.parsing import (
     finalize_matrix_rows,
     render_coverage_matrix_md,
     render_coverage_table,
+    rekey_cases_by_scenario,
     render_qa_review_md,
     render_testcases_md,
 )
@@ -234,7 +236,10 @@ class QAgentRunner:
     def _finalize_cases(
         self, cases: list[dict], matrix_rows: list[CoverageRow],
     ) -> list[dict]:
-        req_items = parse_requirement_items(self.config.test_plan_path)
+        try:
+            req_items = parse_requirement_items(self.config.test_plan_path)
+        except ValueError as exc:
+            raise RuntimeError(f"测试方案无法解析，用例规整终止: {exc}") from exc
         req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(self.config.test_plan_path)
         sc_to_req = {row.scenario_id: row.requirement_id for row in matrix_rows}
         before = len(cases)
@@ -266,7 +271,12 @@ class QAgentRunner:
         plan_content: str,
         risk_content: str,
     ) -> str:
-        items = parse_requirement_items(self.config.test_plan_path)
+        try:
+            items = parse_requirement_items(self.config.test_plan_path)
+        except ValueError as exc:
+            # 上游产物格式滑坡转为可读错误（CLI/服务端均按 RuntimeError 呈现），
+            # 不再以裸 traceback / 无意义异常串结束整跑
+            raise RuntimeError(f"测试方案无法解析，覆盖矩阵终止: {exc}") from exc
         req_ids = [rid for rid, _ in items]
         chunks = list(_chunks(req_ids, MATRIX_REQ_BATCH)) or [req_ids]
         total = len(chunks)
@@ -357,6 +367,9 @@ class QAgentRunner:
                 incoming = []
             kept = keep_one_case_per_row(incoming, chunk)
             kept = fill_missing_cases(kept, chunk)
+            # id 统一按场景改写为 TC-SC-<nnn>：各批次 LLM 自编号会撞名，
+            # merge_cases 按 id 覆盖会把先完成批次的真实用例静默替换成 stub
+            rekey_cases_by_scenario(kept)
             return index, kept
 
         cases: list[dict] = []
@@ -381,6 +394,8 @@ class QAgentRunner:
             raise RuntimeError(f"用例生成 {total} 个批次全部失败")
         if failed:
             self._log(f"  WARNING: {failed}/{total} 个批次生成失败，缺失行由校验阶段兜底")
+        # 按场景编号排序：as_completed 完成序不确定，排序保证同一输入两次运行产物一致
+        cases.sort(key=case_sort_key)
         return cases
 
     # 步级续跑：起点 → 需要从磁盘复用的上游产物
@@ -463,7 +478,13 @@ class QAgentRunner:
             coverage_matrix_text=matrix_content,
             review_text=review_content,
         )
-        raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+        try:
+            raw = extract_document(self.llm.complete(sys_prompt, user_prompt))
+        except RuntimeError as exc:
+            # 修正循环是收尾阶段：单次 LLM 抖动不应毁掉已生成的全部产物，
+            # 保留当前用例进入下一轮校验（fill_missing 仍会兜底结构完整）
+            self._log(f"  修正调用失败，保留当前用例继续: {exc}")
+            return cases
         try:
             incoming = parse_cases_text(raw)
         except ValueError as exc:
@@ -688,32 +709,41 @@ class QAgentRunner:
         t0 = time.perf_counter()
         state.matrix = self._generate_matrix_batches(state.treq, state.plan, state.risk)
         self._write(self.config.coverage_matrix_path, state.matrix)
-        for attempt in range(1, self.config.retry_limit + 1):
+        m_rows: list[CoverageRow] = []
+        if self.config.retry_limit <= 0:
+            # retry_limit<=0：跳过校验循环直接采用生成结果（与 _step_validate 旧行为一致）
             try:
-                req_ids = parse_requirement_ids(self.config.test_plan_path)
                 m_rows = parse_coverage_matrix(self.config.coverage_matrix_path)
-                m_err, m_warn = validate_matrix(m_rows, req_ids, self.config)
             except ValueError as exc:
-                m_err, m_warn = [str(exc)], []
-            for w in m_warn:
-                self._log(f"WARNING: {w}")
-            if not m_err:
-                break
-            self._log(f"  覆盖矩阵校验未通过（第 {attempt}/{self.config.retry_limit} 次）: {m_err[0]}")
-            if attempt >= self.config.retry_limit:
-                result.errors = m_err
+                result.errors = [str(exc)]
                 return False
-            sys_prompt, user_prompt = build_fix_matrix_prompt(
-                state.matrix, m_err, state.plan, self.config,
-            )
-            raw_fix = extract_document(self.llm.complete(sys_prompt, user_prompt))
-            try:
-                fixed_rows = parse_coverage_matrix_text(raw_fix)
-            except ValueError:
-                fixed_rows = parse_coverage_matrix(self.config.coverage_matrix_path)
-            items = parse_requirement_items(self.config.test_plan_path)
-            state.matrix = render_coverage_matrix_md(finalize_matrix_rows(fixed_rows, items))
-            self._write(self.config.coverage_matrix_path, state.matrix)
+        else:
+            for attempt in range(1, self.config.retry_limit + 1):
+                try:
+                    req_ids = parse_requirement_ids(self.config.test_plan_path)
+                    m_rows = parse_coverage_matrix(self.config.coverage_matrix_path)
+                    m_err, m_warn = validate_matrix(m_rows, req_ids, self.config)
+                except ValueError as exc:
+                    m_err, m_warn = [str(exc)], []
+                for w in m_warn:
+                    self._log(f"WARNING: {w}")
+                if not m_err:
+                    break
+                self._log(f"  覆盖矩阵校验未通过（第 {attempt}/{self.config.retry_limit} 次）: {m_err[0]}")
+                if attempt >= self.config.retry_limit:
+                    result.errors = m_err
+                    return False
+                sys_prompt, user_prompt = build_fix_matrix_prompt(
+                    state.matrix, m_err, state.plan, self.config,
+                )
+                raw_fix = extract_document(self.llm.complete(sys_prompt, user_prompt))
+                try:
+                    fixed_rows = parse_coverage_matrix_text(raw_fix)
+                except ValueError:
+                    fixed_rows = parse_coverage_matrix(self.config.coverage_matrix_path)
+                items = parse_requirement_items(self.config.test_plan_path)
+                state.matrix = render_coverage_matrix_md(finalize_matrix_rows(fixed_rows, items))
+                self._write(self.config.coverage_matrix_path, state.matrix)
         self._log(f"Step {n}/{_total} 完成，耗时 {time.perf_counter() - t0:.0f}s")
         mark_step(self.config, step)
         result.steps_completed.append("coverage_matrix")

@@ -38,14 +38,24 @@ class ReviewTraceRow:
     verdict: str
 
 
+_YAML_FENCE_RE = re.compile(
+    r"```[ \t]*ya?ml[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE,
+)
+
+
 def _yaml_blocks(text: str) -> list[str]:
-    """提取 ```yaml 块；若只有未闭合围栏，仍取围栏后全文。"""
-    blocks = re.findall(r"```yaml\s*\n(.*?)\n```", text, re.DOTALL)
+    """提取 ```yaml 块；若只有未闭合围栏，仍取围栏后全文。
+
+    围栏宽容：兼容 LLM 常见的 ``` yaml（带空格）/ ```YAML / ```yml 变体。
+    """
+    blocks = _YAML_FENCE_RE.findall(text)
     if blocks:
         return blocks
-    opened = re.search(r"```yaml\s*\n(.*)$", text, re.DOTALL)
+    opened = re.search(
+        r"```[ \t]*ya?ml[ \t]*\r?\n(.*)$", text, re.DOTALL | re.IGNORECASE,
+    )
     if opened:
-        return [re.sub(r"\n```\s*$", "", opened.group(1))]
+        return [re.sub(r"\r?\n?```\s*$", "", opened.group(1))]
     return []
 
 
@@ -212,8 +222,9 @@ CATEGORY_TO_METHOD = {
     "Concurrency": "场景法",
 }
 ID_PATTERN = re.compile(r"^TC-[A-Z0-9]{2,8}-\d{3}$")
-# SC 编号唯一正则：文本中查找用 findall，整串校验用 fullmatch
-SC_ID_RE = re.compile(r"SC-\d{3}")
+# SC 编号唯一正则：文本中查找用 findall，整串校验用 fullmatch。
+# {3,}：编号超 999 时 render 产生 4 位（SC-1000），findall 不能只咬前三位。
+SC_ID_RE = re.compile(r"SC-\d{3,}")
 _SC_IN_TEXT = SC_ID_RE
 _KEEP_RID_RE = re.compile(r"^\s*(R[\w-]*)\s*:")
 _STEP_SPLIT = re.compile(r"(?:^|[\s。；;])\d+[\.、\)]\s*")
@@ -470,6 +481,30 @@ def merge_cases(existing: list[dict], incoming: list[dict]) -> list[dict]:
         else:
             extras.append(case)
     return list(merged.values()) + extras
+
+
+def rekey_cases_by_scenario(cases: list[dict]) -> list[dict]:
+    """把用例 id 统一改写为 TC-SC-<nnn>（按 title/id 中的场景编号）。
+
+    LLM 在不同批次里会各自从 TC-XXX-001 开始编号，跨批次合并时同名 id
+    互相覆盖，真实用例被占位 stub 静默替换。一行一用例后 id 与场景
+    一一对应，按场景重写即可彻底消除冲突，且与脚本兜底的 stub 命名一致。
+    """
+    for case in cases:
+        sids = case_scenario_ids(case)
+        if sids:
+            case["id"] = f"TC-SC-{sids[0].split('-', 1)[1]}"
+    return cases
+
+
+def case_sort_key(case: dict) -> tuple:
+    """用例排序键：按场景编号数值升序，无场景的排最后（保持稳定输出）。"""
+    sids = case_scenario_ids(case)
+    if sids:
+        digits = sids[0].split("-", 1)[1]
+        if digits.isdigit():
+            return (0, int(digits), str(case.get("id") or ""))
+    return (1, 0, str(case.get("id") or ""))
 
 
 _REQ_BLOCK_RE = re.compile(r"```requirements\s*\n(.*?)\n```", re.DOTALL)

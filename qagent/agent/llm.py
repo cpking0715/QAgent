@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import os
 import threading
 import time
@@ -18,6 +20,8 @@ import urllib.request
 from typing import Callable, Protocol
 
 from qagent.config import LLMConfig
+
+logger = logging.getLogger("qagent.agent.llm")
 
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
@@ -101,7 +105,12 @@ class OpenAILLM:
             ) as response:
                 if self.config.stream:
                     return self._read_stream(response)
-                body = json.loads(response.read().decode("utf-8"))
+                try:
+                    body = json.loads(response.read().decode("utf-8"))
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    # 建连成功后的读体阶段：超时/重置/半截响应在这里抛原始异常，
+                    # 必须包装成 RuntimeError 才能进入重试与批次容错
+                    raise RuntimeError(f"LLM 网络错误: {exc}") from exc
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"LLM API 错误 ({exc.code}): {detail}") from exc
@@ -109,38 +118,66 @@ class OpenAILLM:
             raise RuntimeError(f"LLM 网络错误: {exc.reason}") from exc
 
         try:
-            return body["choices"][0]["message"]["content"]
+            choice = body["choices"][0]
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(f"LLM 响应格式异常: {body}") from exc
+        content = (choice.get("message") or {}).get("content")
+        if not content or not str(content).strip():
+            # content 为 null（内容过滤/截断的常见表现）按可重试错误处理
+            raise RuntimeError(
+                f"LLM 返回空内容（finish_reason={choice.get('finish_reason')}）"
+            )
+        if choice.get("finish_reason") == "length":
+            logger.warning(
+                "LLM 输出因 max_tokens=%d 被截断（finish_reason=length），产物可能不完整",
+                self.config.max_tokens,
+            )
+        return content
 
     def _read_stream(self, response) -> str:
         """逐行读取 SSE 流并聚合 content；chunk 间检查取消，实现秒级终止。"""
         parts: list[str] = []
-        for raw_line in response:
-            if self.should_cancel is not None and self.should_cancel():
-                raise LLMCancelled("用户终止")
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            try:
-                delta = chunk["choices"][0]["delta"]
-            except (KeyError, IndexError, TypeError):
-                continue
-            thinking = delta.get("reasoning_content")
-            if thinking:
-                _emit(self.on_thinking_delta, thinking)
-            content = delta.get("content")
-            if content:
-                _emit(self.on_content_delta, content)
-                parts.append(content)
-        return "".join(parts)
+        finish_reason: str | None = None
+        try:
+            for raw_line in response:
+                if self.should_cancel is not None and self.should_cancel():
+                    raise LLMCancelled("用户终止")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                try:
+                    choice = chunk["choices"][0]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta") or {}
+                thinking = delta.get("reasoning_content")
+                if thinking:
+                    _emit(self.on_thinking_delta, thinking)
+                content = delta.get("content")
+                if content:
+                    _emit(self.on_content_delta, content)
+                    parts.append(content)
+        except (OSError, http.client.HTTPException) as exc:
+            # 长连接流式读取最易受瞬时网络抖动影响：统一包装为可重试的 RuntimeError
+            raise RuntimeError(f"LLM 网络错误: {exc}") from exc
+        text = "".join(parts)
+        if not text.strip():
+            raise RuntimeError(f"LLM 流式返回空内容（finish_reason={finish_reason}）")
+        if finish_reason == "length":
+            logger.warning(
+                "LLM 输出因 max_tokens=%d 被截断（finish_reason=length），产物可能不完整",
+                self.config.max_tokens,
+            )
+        return text
 
     def complete(self, system: str, user: str) -> str:
         """单次请求走 _complete_once；可重试错误按指数退避重试，全局信号量限流。"""
@@ -157,7 +194,7 @@ class OpenAILLM:
 
 
 def _is_retryable(message: str) -> bool:
-    if message.startswith("LLM 网络错误"):
+    if message.startswith("LLM 网络错误") or "返回空内容" in message:
         return True
     prefix = "LLM API 错误 ("
     if message.startswith(prefix):
@@ -195,7 +232,7 @@ class MockLLM:
         task_markers = [
             ("生成完整的 coverage-matrix.md", "coverage-matrix"),
             ("生成完整的 qa-review.md", "qa-review"),
-            ("生成完整的 testcases.md", "testcases"),
+            ("生成 testcases.md", "testcases"),
             ("生成完整的 risk.md", "risk.md"),
             ("生成完整的 test-plan.md", "test-plan"),
             ("生成完整的 test-requirements.md", "test-requirements"),

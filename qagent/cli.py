@@ -184,7 +184,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     try:
         result = runner.run(requirement, start_from=args.from_step)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}")
         return 1
 

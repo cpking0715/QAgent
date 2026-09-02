@@ -11,7 +11,7 @@
 | **C. Cursor Skill** | `/qa generate` | 在 IDE 里对话生成，可人工介入 |
 | **D. Docker** | `deploy/docker-compose.yml` | 服务器或本机 Docker Desktop |
 
-设计细节见 [`AGENT.md`](AGENT.md)。内网/飞书部署见 [`deploy/README.md`](deploy/README.md)。
+设计细节见 [`AGENT.md`](AGENT.md)。内网/飞书部署见 [`deploy/README.md`](deploy/README.md)。产品评审与迭代路线见 [`docs/product-review-2026-09.md`](docs/product-review-2026-09.md)。
 
 下文命令里：
 
@@ -297,7 +297,7 @@ qagent serve --host 0.0.0.0 --port 8765 --no-browser
 8. 左侧任务栏可拖宽，任务按**今天 / 昨天 / 更早**分组，条目显示状态、用例数、产物数与创建时间。
 9. 完成后可继续对话修订（例如「给登录补异常用例」）；「新对话」开始下一个任务，多个任务可并行。
 
-可选口令（内网不想裸奔时）：
+内网口令（绑定 `0.0.0.0` 时必配，否则拒绝启动）：
 
 Windows PowerShell：
 
@@ -315,7 +315,7 @@ qagent serve --host 0.0.0.0 --port 8765 --no-browser
 
 若开了口令，浏览器第一次访问接口时会提示输入，保存在本机。
 
-**安全边界说明（内网共享模式）**：QAgent 采用单口令共享池模型——配置 `QAGENT_TOKEN` 后所有持令用户共用同一任务空间，任意持令者可见、可操作全部任务；任务归属（`X-User` / 飞书用户）仅用于列表过滤与飞书会话绑定，不做读写隔离，且请求头可被任意客户端伪造，请勿作为访问控制依据。未配置口令时请仅绑定 `127.0.0.1` 使用（默认即是）。写接口校验 Origin 与 Host 同源以防浏览器跨站滥用；SSE 的 token 经 query 传递（EventSource 限制），反向代理如记录 query 日志请自行脱敏。
+**安全边界说明（内网共享模式）**：QAgent 采用单口令共享池模型——配置 `QAGENT_TOKEN` 后所有持令用户共用同一任务空间，任意持令者可见、可操作全部任务；任务归属（`X-User` / 飞书用户）仅用于列表过滤与飞书会话绑定，不做读写隔离，且请求头可被任意客户端伪造，请勿作为访问控制依据。**绑定非 127.0.0.1 且未配置口令时服务会拒绝启动**（避免无口令裸奔与 API Key 外泄链路）；确认网络可信时可用 `QAGENT_ALLOW_NO_TOKEN=1` 显式跳过该检查。写接口校验 Origin 与 Host 同源以防浏览器跨站滥用；SSE 的 token 经 query 传递（EventSource 限制），反向代理如记录 query 日志请自行脱敏。上传体积上限 50MB。
 
 任务数据默认写在当前目录 `data/jobs/`（可用环境变量 `QAGENT_JOBS_DIR` 改）。
 
@@ -504,7 +504,7 @@ qagent serve --host 0.0.0.0 --port 8765 --no-browser
 | `qagent: command not found` | 先激活 `.venv`；或 `python -m pip install -e .`；或 `python -m qagent.cli --help` |
 | 未配置 LLM API Key | 页面左下角「设置」填写；或写 `qagent.local.yaml`；或设 `OPENAI_API_KEY` |
 | 读取 PDF 需要 pypdf | `python -m pip install -e .`（已包含 pypdf）后重跑 |
-| 上传提示「请上传 md/pdf/docx」 | 只支持这些后缀；刷新页面后再传 |
+| 上传提示「请上传 md/txt/pdf/docx」 | 只支持这些后缀（旧版 `.doc` 请先用 Word 另存为 `.docx`）；单文件上限 50MB；刷新页面后再传 |
 | 任务一直「生成中」、日志不再更新 | 多半是服务被重启、进程没了；点「补齐缺失产物（保留已有）」从断点继续，或「重新整跑」 |
 | 同事打不开 `0.0.0.0:8765` | 用机器局域网 IP；Windows 放行防火墙；确认 `--host 0.0.0.0` |
 | 飞书收不到消息 | 内网无公网域名时改用 Web；回调必须是公网 HTTPS |

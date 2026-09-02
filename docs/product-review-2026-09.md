@@ -1,0 +1,143 @@
+# QAgent 产品评审报告（2026-09-02）
+
+> 评审人视角：资深产品经理 + 全栈工程师
+> 评审范围：`qagent/`（服务端 / Agent 流水线 / 解析导出 / Web 前端）、`deploy/`、`tests/`、文档
+> 结论先行：**产品核心价值链路（文档 → 测试资产）成立、工程底子好，但存在 6 个 P0 级正确性/安全缺陷与一批体验硬伤，本评审已全部修复 P0 与主要 P1（附回归测试），并给出后续路线图。**
+
+---
+
+## 1. 产品定位与现状盘点
+
+**一句话定位**：面向测试团队的"需求文档进、可执行测试资产出"的确定性流水线 Agent，主打内网多人 Web 协作 + CLI/CI + IDE Skill 三入口。
+
+**核心资产**：
+- 9 步固定流水线（需求 → 方案 → 风险 → 矩阵 → 用例 → 评审 → 校验 → 导出），脚本侧兜底保证结构合法；
+- 分阶段人工确认工作流（分段生成 → 在线编辑 → 续跑），切中真实评审节奏；
+- 批次并行 + 断点续跑 + 秒级取消 + 流式尾流，长任务的可用性设计超出同类内网工具平均水准。
+
+**主要风险面**：正确性静默劣化（结构合法掩盖内容缺失）、异常兜底链不完整导致卡死、内网部署的鉴权与数据边界、单文件前端的健壮性。
+
+**评审基线**：`pytest` 163 例中 1 例因测试自身竞态失败（`test_phase4.py` 断言写死批次编号，并行下首个失败的 LLM 调用来自哪个批次不确定）。
+
+---
+
+## 2. 本次已修复（P0 / 主要 P1，均附回归测试）
+
+### 2.1 正确性（最严重）
+
+| # | 问题 | 影响 | 修复 |
+|---|------|------|------|
+| P0 | **跨批次用例 ID 冲突**：各批次 LLM 自编号 `TC-XXX-001`，`merge_cases` 按 id 后写覆盖，真实用例被占位 stub 静默替换，`success=True` 无任何提示 | 交付物内容级丢失，且丢哪批取决于完成顺序（不可复现） | 批次内按场景 SC 确定性重写 id（`rekey_cases_by_scenario`，`parsing.py`）+ 合并后按场景号排序；prompt 同步明确 `SC-001 → TC-SC-001` 规则 |
+| P0 | **LLM 读体阶段网络异常未包装**：`socket.timeout`/`IncompleteRead`/`ConnectionResetError` 绕过重试（消息前缀协议不匹配）与批次容错（非 RuntimeError） | 长流式生成期间任何一次网络抖动 = 整任务失败，与"单批失败不拖垮整轮"的设计目标直接矛盾 | `_complete_once`/`_read_stream` 统一包装为可重试 `RuntimeError`；`content=None`/空流也按可重试处理；`finish_reason=length` 打 WARNING |
+| P0 | **start_run 无互斥**：并发两个 run 请求都读到非运行态 → 双跑、日志互清、产物二次覆盖、双倍计费 | 多人/双击场景真实可触发 | 状态检查与置 running 移入 `job_lock`（`service.start_run`） |
+| P1 | `retry_limit=0` 时 `_step_matrix` 引用未定义变量 `m_rows` 崩溃 | 配置即崩 | 循环前初始化 + `retry_limit<=0` 走"跳过校验直接采用"路径（与 `_step_validate` 旧行为一致） |
+| P1 | `parse_requirement_items` 的 ValueError 穿透为裸 traceback | 方案格式小滑坡 = 整跑硬崩且无中间产物提示 | 矩阵/用例规整入口转为可读 RuntimeError；CLI 异常捕获扩为 `(RuntimeError, ValueError, OSError)` |
+| P1 | `_repair_cases` 修正循环的 LLM 调用无保护 | 收尾阶段一次抖动毁掉全部已生成产物 | 失败保留当前用例进入下一轮校验 |
+| P1 | **docx 摄入丢失全部表格**（python-docx `paragraphs` 不含表格） | Word 版 PRD 的 API 清单/字段约束"合法地漏测"，最难发现的漏测源 | 遍历 `doc.tables` 拼接（保持表格行结构）；`.doc` 旧格式从支持列表移除并给出明确指引 |
+| P1 | yaml 围栏只认 ```` ```yaml ```` 精确写法 | ```` ``` yaml ```` / ```` ```YAML ```` 变体导致解析失败重试耗尽 | 围栏正则宽容大小写与空白 |
+| P2 | `SC-\d{3}` 在 4 位编号（≥1000 场景）下 findall 只咬前三位 | 大矩阵覆盖判定与校验互相矛盾 | 统一 `SC-\d{3,}` |
+
+### 2.2 安全
+
+| # | 问题 | 影响 | 修复 |
+|---|------|------|------|
+| P0 | **飞书回调空 token 绕过**（`if expected and token and ...`）且处理器异常直接 500 | 伪造事件注入文档/消耗 API Key/线程 DoS；飞书按 5xx 重推造成重复消费 | token 缺失或不匹配均拒绝（常量时间比较）；`handle_feishu_event` 整体兜底永远返回 200；飞书文件加扩展名白名单与非空校验 |
+| P0 | **非回环绑定 + 无口令 = 完全开放**，且 `/api/settings` 可改 `base_url` 把本机 API Key 发往任意地址 | 部署即触发 | `serve()` 对非 127.0.0.1 且无 token 的启动直接拒绝（`QAGENT_ALLOW_NO_TOKEN=1` 显式跳过）；上传体积上限 50MB；SSE token 比较改 `hmac.compare_digest` |
+| P1 | Markdown 链接未过滤协议，`javascript:` XSS 注入面（输入文档预览） | 诱导上传恶意"需求文档"即可注入 | 链接目标协议白名单（http/mailto/#//相对路径），其余降级纯文本 |
+
+### 2.3 可靠性
+
+| # | 问题 | 修复 |
+|---|------|------|
+| P0 | 异常处理器自身写盘失败 → 任务永久卡 running | `_ensure_terminal` 兜底复查 + 强制置 failed |
+| P1 | chat.jsonl 单行损坏 → 接口永久 500 + SSE 重连风暴 | 坏行跳过；读取容错 `errors="replace"` |
+| P1 | meta.json 断电半写 → 任务不可见不可删 | 坏文件隔离为 `.corrupt` 并重建最小 meta（status=failed，错误信息可见），任务可删 |
+| P1 | SSE 无心跳：死连接/卡死任务线程永久泄漏 | 15s 心跳注释帧 + 6h 连接生命周期上限 |
+| P1 | Ctrl+C/SIGTERM 后进程挂数分钟（executor 等在途 600s LLM 调用） | `service.shutdown()`（`cancel_futures=True`）+ SIGTERM 处理；只关自建的 executor |
+| P1 | chat/review 把 failed 任务"洗白"成 ready | 保留进入 revising 前的 failed/cancelled 状态 |
+| P2 | `save_artifact` 运行中可写、非原子 | 运行/修订中拒绝编辑；tmp+replace 原子写 |
+| P2 | delete 与 start_run 竞态 | delete 持 `job_lock` 后复查状态 |
+| P2 | 坏 job_id / 坏 JSON 导致 500 而非 400 | GET/DELETE/PUT/POST 各路径补 ValueError/JSONDecodeError → 400 |
+| P2 | `stop_after` 延迟到流水线线程内才校验 | `start_run` 入口校验，接口直接 400 |
+
+### 2.4 前端体验（index.html）
+
+| # | 问题 | 修复 |
+|---|------|------|
+| P0 | **IME 组词 Enter 误发**：中文输入法选词回车把半成品消息发给 LLM | `isComposing`/`keyCode 229` 守卫（聊天框 + 口令弹窗） |
+| P0 | **系统性无错误捕获**：后端 500 = 按钮没反应；上传失败文件队列已被清空无法恢复 | `createAndRun` 失败退还文件与文字；`send/run/select/refreshJobs` 全链路 try/catch + toast；全局 `unhandledrejection` 兜底；`run` 启动失败从静默吞掉改为可见 toast |
+| P1 | SSE 断线 600ms 固定重连、任务删除后死循环 | 指数退避（600ms→10s 上限）+ 404 自动回欢迎页 + 连接提示 |
+| P1 | 预览/编辑绕过 `api()`：错误 HTML 灌进编辑框，一保存即覆盖产物 | `apiText()` 统一 401/错误通道；编辑载入失败不进编辑态 |
+| P1 | 输入文档与产物同名时预览二义（产品文案鼓励上传同名种子文件） | 下拉 value 加 `input:`/`artifact:` 前缀，同名双入口都可达（产物侧标注"（生成产物）"） |
+| P1 | SSE 每秒全量重建对话流 DOM：选中文本被反复清掉、长任务卡顿 | 结构签名未变走轻量路径：只替换状态卡（含尾流/日志滚动锚定），聊天记录 DOM 不动 |
+| P1 | 移动端侧栏 `display:none`，新对话/历史完全不可达 | 汉堡菜单 + 遮罩抽屉；顶栏显示当前任务标题 |
+| P1 | 拖文件拖偏 → 浏览器用文件替换整页 | 页面级 dragover/drop 拦截，拖到任意位置视为添加附件 |
+| P2 | 文件不做前端预校验 | 扩展名/大小（50MB）即时过滤并提示忽略原因 |
+| P2 | 并发 401 叠弹、前一 Promise 永久悬挂 | 口令弹窗共享同一 in-flight Promise |
+| P2 | 深色主题 8 处硬编码色值游离令牌体系、注释漂移 | 收编为 `--raise/--raise-strong/--raise-line/--sunk` 令牌；注释同步为青瓷主色 |
+| P2 | settings/openWith 无 Esc 关闭 | Esc 统一关闭最上层浮层；生成中离开页面 beforeunload 提醒 |
+
+### 2.5 测试体系
+
+- 修复竞态测试 `test_case_batch_partial_llm_failure_does_not_abort`（不再断言具体批次编号）；
+- 更新 `test_list_jobs_skips_corrupt_meta_without_crash` → 新语义"坏 meta 隔离重建、可见可删"；
+- 新增 `tests/test_hardening.py`（24 例）：LLM 读体异常/空内容/空流重试、跨批 ID 冲突消除与确定性排序、围栏变体、SC-1000、BOM/docx 表格/.doc 拒绝、chat 坏行、并发 start_run 互斥、failed 不被洗白、飞书鉴权三态与文件过滤、HTTP 4xx 语义、飞书处理器异常回 200、上传忽略报告、stop_after 入口校验；
+- **当前全量 187 例通过**（两轮验证）。
+
+---
+
+## 3. 遗留问题（本次未实施，按优先级排序）
+
+### P1（建议下一迭代完成）
+
+1. **Web chat 同步阻塞模型**：`POST /chat` 服务端同步等 LLM，代理超时后 UI 与后端状态分叉（重发被 400 拒绝形成死锁）。建议 chat 全面后台化（像 review 一样返回 revising + SSE 跟进），飞书路径单独保留同步语义。
+2. **上下文护栏**：默认 `full` 模式无总长度检查，超模型窗口直接全批失败；`sliced` 模式头部截断有系统性偏置（plan 后半章节被丢弃）。建议按 token 估算自动降级 + 按章节边界截断。
+3. **stub 质量护栏**：解析失败批次退化为占位用例后 `success=True` 不可见。建议 stub 占比超阈值（如 20%）视为校验失败进修正循环，并在 qa-review.md 标注低置信度场景。
+4. **IDOR/权限模型**：owner 仅用于列表过滤，知道 job id 即可读写删。单口令共享池是明确的取舍，但建议至少提供"任务级只读分享"能力。
+
+### P2（择机）
+
+5. 任务列表无分页/搜索，目录全量扫描（上千任务后线性变慢）；
+6. `data/jobs` 无保留策略/归档 CLI，磁盘无限增长；
+7. chat.jsonl 无限增长且 stat 变更即全量重读；
+8. `parsing.py`（~880 行）职责过载，`infer_requirement_ref` 硬编码业务关键词（卡证/票据/模板…）应移入 rules.yaml；
+9. `runner.py` 五张平行顺序表（`_STATE_ATTR/_RESUME_KEYS/_EXEC_ORDER/_UPSTREAM_NEEDS/_UPSTREAM_PATHS`）应合并为单表驱动的 `StepSpec`；
+10. 死代码清理：`build_qa_review_prompt`、`merge_documents_legacy`、`_START_CHOICES` 等；
+11. xmind 仅 XMind 2020+ 格式（XMind 8 不兼容），可考虑 OPML 兜底；
+12. `_PERF_HINTS`/文档关键词启发式换业务域即失准，配置化；
+13. SSE 终态无显式 `event: done` 帧，第三方客户端会陷入重连循环；
+14. 前端 `STEPS`/`ART_LABELS` 与后端双份硬编码，建议 job payload 下发元数据。
+
+---
+
+## 4. 迭代路线图
+
+### 近期（1-2 周）——补齐可靠性尾巴
+- Web chat 后台化（遗留 P1-1）；上下文 token 护栏与 sliced 转正（P1-2）；
+- stub 占比护栏 + qa-review 低置信度标注（P1-3）；
+- 任务分页/搜索 + `qagent jobs prune` 清理 CLI（P2-5/6）。
+
+### 中期（1-2 月）——质量与规模
+- **多需求并发工程化**：输入文档集管理、按模块拆任务、批量运行面板；
+- **知识沉淀**：rules.yaml 全量配置化（含启发式关键词）、团队规则包导入导出；
+- **导出生态**：Jira/Xray/TestRail 插件（`qagent.exporters` 已预留扩展点）、OPML/Freeplane 导图兜底；
+- **可观测**：每次运行的 token 消耗/耗时/批次成功率落盘，任务详情页可视化（先有数据再谈优化）。
+
+### 远期（季度）——从"生成工具"到"测试资产平台"
+- **用例质量评分**：基于矩阵覆盖率、stub 占比、审阅问题的量化评分，形成回归基线；
+- **diff 式修订**：需求文档变更后只重生成受影响链路（R 级影响分析）；
+- **自动化衔接**：Playwright 脚手架生成（README 二期规划）、Allure 报告回灌；
+- **多人协作**：任务级权限（只读分享）、审阅批注、产物版本历史。
+
+---
+
+## 5. 验证记录
+
+| 项 | 结果 |
+|---|---|
+| `python3 -m pytest`（两轮） | **187 passed**（基线 163 例含 1 竞态失败 → 修复后 187 例全绿） |
+| `python3 -m qagent.skills_gen --check` | 通过（SKILL.md 与 templates 同步） |
+| 前端内联 JS `node --check` | 语法通过 |
+| 浏览器冒烟 | 见提交说明（暗色主题三区布局 / 上传 / IME / SSE） |
+
+> 修复涉及文件：`qagent/agent/{llm,runner,prompts}.py`、`qagent/{parsing,ingest,cli}.py`、`qagent/server/{app,service,jobs,feishu}.py`、`qagent/server/static/index.html`、`tests/{test_hardening.py,test_concurrency.py,test_phase4.py}`。

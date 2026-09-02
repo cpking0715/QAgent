@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import mimetypes
+import os
 import re
+import signal
 import threading
 import time
 import webbrowser
@@ -25,6 +28,9 @@ logger = logging.getLogger("qagent.server.app")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_CACHE: tuple[int, bytes] | None = None  # (mtime_ns, html)：页面改动即时生效，无需重启
 SSE_INTERVAL_SECONDS = 1.0
+SSE_PING_SECONDS = 15.0    # 心跳注释帧间隔：让死连接可被探测、代理不掐空闲连接
+SSE_MAX_LIFETIME = 6 * 3600.0  # 单条 SSE 连接最长时长，超时由 EventSource 自动重连
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 上传体积上限（含 multipart 开销）
 _TERMINAL_STATUSES = {"ready", "failed", "cancelled", "uploaded"}
 
 
@@ -124,17 +130,21 @@ def _parse_multipart(body: bytes, boundary: str) -> list[dict]:
     return fields
 
 
-def _uploads_from_multipart(body: bytes, content_type: str) -> list[tuple[str, bytes]]:
+def _uploads_from_multipart(body: bytes, content_type: str) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """返回 (可用上传, 被忽略的文件名)。扩展名/空文件被忽略时向用户报告。"""
     uploads: list[tuple[str, bytes]] = []
+    skipped: list[str] = []
     for field in _parse_multipart(body, _multipart_boundary(content_type)):
         if field["name"] not in {"files", "file"}:
             continue
         name = Path(field["filename"] or "").name
-        if not name or Path(name).suffix.lower() not in SUPPORTED:
+        if not name:
             continue
-        if field["data"]:
-            uploads.append((name, field["data"]))
-    return uploads
+        if Path(name).suffix.lower() not in SUPPORTED or not field["data"]:
+            skipped.append(name)
+            continue
+        uploads.append((name, field["data"]))
+    return uploads, skipped
 
 
 def create_handler(service: QAgentService):
@@ -181,6 +191,8 @@ def create_handler(service: QAgentService):
                     _json(self, 200, service.get_job(parts[3]))
                 except FileNotFoundError as exc:
                     _json(self, 404, {"error": str(exc)})
+                except ValueError as exc:
+                    _json(self, 400, {"error": str(exc)})
                 return
             if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "events":
                 self._sse_events(parts[3], parsed.query)
@@ -240,19 +252,33 @@ def create_handler(service: QAgentService):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/feishu/event":
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_UPLOAD_BYTES:
+                    _json(self, 413, {"error": "请求体过大"})
+                    return
+                body = self.rfile.read(length)
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                 except json.JSONDecodeError:
                     _json(self, 400, {"error": "invalid json"})
                     return
-                _json(self, 200, handle_feishu_event(service, payload, _headers(self)))
+                # 处理器整体兜底：任何异常都返回 200，避免飞书按 5xx 重推造成重复消费
+                try:
+                    result = handle_feishu_event(service, payload, _headers(self))
+                except Exception:
+                    logger.exception("飞书事件处理异常")
+                    result = {"ok": False, "error": "internal"}
+                _json(self, 200, result)
                 return
             owner = self._auth()
             if owner is None:
                 return
             if path == "/api/settings":
-                body = _read_json(self)
+                try:
+                    body = _read_json(self)
+                except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+                    _json(self, 400, {"error": f"请求体不是合法 JSON: {exc}"})
+                    return
                 try:
                     _json(
                         self,
@@ -367,6 +393,9 @@ def create_handler(service: QAgentService):
                 except FileNotFoundError as exc:
                     _json(self, 404, {"error": str(exc)})
                     return
+                except ValueError as exc:
+                    _json(self, 400, {"error": str(exc)})
+                    return
                 except RuntimeError as exc:
                     _json(self, 400, {"error": str(exc)})
                     return
@@ -379,14 +408,19 @@ def create_handler(service: QAgentService):
             expected = configured_token()
             if expected:
                 token = (parse_qs(query).get("token") or [""])[0]
-                if token != expected:
+                if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
                     _json(self, 401, {"error": "未授权"})
                     return
             try:
-                job = service.get_job(job_id)
+                service.get_job(job_id)
             except FileNotFoundError as exc:
                 _json(self, 404, {"error": str(exc)})
                 return
+            except ValueError as exc:
+                _json(self, 400, {"error": str(exc)})
+                return
+            started = time.monotonic()
+            last_ping = started
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -406,6 +440,14 @@ def create_handler(service: QAgentService):
                         self.wfile.flush()
                     if job.get("status") in _TERMINAL_STATUSES:
                         break
+                    now = time.monotonic()
+                    if now - last_ping >= SSE_PING_SECONDS:
+                        # 心跳注释帧：探测死连接、保活中间代理
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = now
+                    if now - started >= SSE_MAX_LIFETIME:
+                        return  # 超长连接主动断开，EventSource 会自动重连
                     time.sleep(SSE_INTERVAL_SECONDS)
             except (BrokenPipeError, ConnectionResetError):
                 return  # 客户端断开
@@ -415,14 +457,20 @@ def create_handler(service: QAgentService):
         def _create_job(self, owner: str) -> None:
             content_type = self.headers.get("Content-Type", "")
             uploads: list[tuple[str, bytes]] = []
+            skipped: list[str] = []
             if "multipart/form-data" in content_type:
                 length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_UPLOAD_BYTES:
+                    _json(self, 413, {"error": "上传内容过大（上限 50MB）"})
+                    return
                 body = self.rfile.read(length) if length else b""
-                uploads = _uploads_from_multipart(body, content_type)
+                uploads, skipped = _uploads_from_multipart(body, content_type)
             if not uploads:
-                _json(self, 400, {"error": "请上传 md/pdf/docx 文档"})
+                _json(self, 400, {"error": "请上传 md/txt/pdf/docx 文档"})
                 return
             job = service.create_job(owner, uploads)
+            if skipped:
+                job["ignored_uploads"] = skipped
             _json(self, 200, job)
 
     return Handler
@@ -436,11 +484,23 @@ def serve(
     service: QAgentService | None = None,
 ) -> None:
     job_store = store or JobStore(default_jobs_root())
+    owns_service = service is None
     app = service or QAgentService(job_store)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+    if not is_loopback and not configured_token():
+        # 开放绑定 + 无口令 = 任何人可建任务/改 base_url（进而把本机 API Key
+        # 发往任意地址）。拒绝启动；确需裸奔时显式设置 QAGENT_ALLOW_NO_TOKEN=1
+        if os.environ.get("QAGENT_ALLOW_NO_TOKEN") != "1":
+            raise SystemExit(
+                "安全检查未通过：--host 非 127.0.0.1 且未配置口令。\n"
+                "  方案一：export QAGENT_TOKEN=内网口令 后再启动（推荐）\n"
+                "  方案二：确认网络环境可信后 export QAGENT_ALLOW_NO_TOKEN=1 跳过检查"
+            )
+        logger.warning("已允许无口令开放监听（QAGENT_ALLOW_NO_TOKEN=1），请自行确保网络可信")
     stale = job_store.mark_stale_on_startup()
     if stale:
         logger.warning("服务重启：%d 个中断任务已标记为 failed（可续跑）", stale)
@@ -449,9 +509,18 @@ def serve(
     print(f"[QAgent] 服务已启动 {url}  任务目录 {job_store.root}", flush=True)
     if open_browser and host in {"127.0.0.1", "localhost"}:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+
+    def _term(_signum, _frame):
+        raise KeyboardInterrupt  # SIGTERM（docker stop）与 Ctrl+C 同路径退出
+
     try:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _term)
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[QAgent] 已停止")
     finally:
         httpd.server_close()
+        if owns_service:
+            # 不等待在途 LLM 调用（最长 600s×重试），避免 Ctrl+C 后挂数分钟
+            app.shutdown()

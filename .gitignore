@@ -20,3 +20,9 @@ __pycache__/
 .venv/
 *.egg-info/
 .DS_Store
+
+# 本地工具产物（会话/扫描/浏览器快照）
+.playwright-mcp/
+.mimosa/
+.zcode/
+.pytest_cache/

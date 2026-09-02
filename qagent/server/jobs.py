@@ -178,39 +178,64 @@ class JobStore:
         path = self.meta_path(job_id)
         if not path.is_file():
             raise FileNotFoundError(f"任务不存在: {job_id}")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data: dict = {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            # 断电/磁盘满导致的半写 meta：隔离坏文件并重建最小 meta，
+            # 保证任务在列表中可见、可删除，而不是整库扫描时被静默跳过
+            backup = path.with_name(path.name + ".corrupt")
+            try:
+                os.replace(path, backup)
+                logger.warning("meta.json 损坏已隔离: %s -> %s (%s)", path, backup, exc)
+            except OSError:
+                logger.warning("meta.json 损坏且隔离失败: %s (%s)", path, exc)
+            data = {
+                "id": job_id,
+                "status": "failed",
+                "error": [f"meta.json 损坏（{exc}），原始文件已隔离为 {backup.name}"],
+            }
+        data.setdefault("id", job_id)
+        if not data.get("created_at"):
+            data["created_at"] = utc_now()
         allowed = {item.name for item in fields(JobMeta)}
         meta = JobMeta(**{key: value for key, value in data.items() if key in allowed})
+        if meta.status not in STATUSES:
+            meta.status = "failed"
         self._meta_cache[job_id] = copy.deepcopy(meta)
         return meta
 
     def delete(self, job_id: str) -> None:
-        meta = self.load(job_id)
-        if meta.status in {"running", "revising"}:
-            raise RuntimeError("任务执行中，无法删除")
-        directory = self.job_dir(job_id)
-        index_path = self.root / "feishu-chats.json"
-        if index_path.is_file():
-            try:
-                mapping = json.loads(index_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                mapping = {}
-            changed = False
-            for chat_id, bound in list(mapping.items()):
-                if bound == job_id:
-                    mapping.pop(chat_id, None)
-                    changed = True
-            if changed:
-                index_path.write_text(
-                    json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8",
-                )
-        shutil.rmtree(directory, ignore_errors=False)
-        with self._locks_guard:
-            self._locks.pop(job_id, None)
-            self._meta_locks.pop(job_id, None)
-            self._meta_cache.pop(job_id, None)
-            self._log_state.pop(job_id, None)
-            self._chat_cache.pop(job_id, None)
+        # 持 job_lock 删除：与 start_run 的"标记 running → 提交流水线"串行化，
+        # 避免删掉目录后流水线线程又把产物写回去
+        lock = self.job_lock(job_id)
+        with lock:
+            meta = self.load(job_id)
+            if meta.status in {"running", "revising"}:
+                raise RuntimeError("任务执行中，无法删除")
+            directory = self.job_dir(job_id)
+            index_path = self.root / "feishu-chats.json"
+            if index_path.is_file():
+                try:
+                    mapping = json.loads(index_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    mapping = {}
+                changed = False
+                for chat_id, bound in list(mapping.items()):
+                    if bound == job_id:
+                        mapping.pop(chat_id, None)
+                        changed = True
+                if changed:
+                    index_path.write_text(
+                        json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8",
+                    )
+            shutil.rmtree(directory, ignore_errors=False)
+            with self._locks_guard:
+                self._locks.pop(job_id, None)
+                self._meta_locks.pop(job_id, None)
+                self._meta_cache.pop(job_id, None)
+                self._log_state.pop(job_id, None)
+                self._chat_cache.pop(job_id, None)
 
     def list_jobs(self, owner: str | None = None) -> list[JobMeta]:
         # 只做目录级扫描发现新任务，meta 读取走内存缓存
@@ -322,11 +347,14 @@ class JobStore:
         cached = self._chat_cache.get(job_id)
         if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
             return cached[2][-limit:]
-        rows = [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        rows: list[dict[str, str]] = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue  # 半截写入的坏行直接跳过，不让单行损坏拖垮整个会话
         self._chat_cache[job_id] = (stat.st_size, stat.st_mtime_ns, rows)
         return rows[-limit:]
 

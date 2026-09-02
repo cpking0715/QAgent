@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SUPPORTED_TEXT = {".md", ".txt", ".markdown"}
-SUPPORTED_BINARY = {".pdf", ".docx", ".doc"}
+SUPPORTED_BINARY = {".pdf", ".docx"}
 SUPPORTED = SUPPORTED_TEXT | SUPPORTED_BINARY
 
 TEST_REQUIREMENTS_NAMES = {
@@ -27,7 +27,9 @@ class IngestResult:
 
 
 def _read_text_file(path: Path) -> str:
-    for encoding in ("utf-8", "utf-8-sig", "gbk"):
+    # utf-8-sig 必须先于 utf-8：BOM 文件用 utf-8 也能"读成功"，但首行残留
+    # \ufeff 会让标题/章节匹配全部失效
+    for encoding in ("utf-8-sig", "utf-8", "gbk"):
         try:
             return path.read_text(encoding=encoding)
         except UnicodeDecodeError:
@@ -59,7 +61,14 @@ def _read_docx(path: Path) -> str:
             f"读取 Word 需要安装 python-docx: pip install python-docx ({path.name})"
         ) from exc
     doc = Document(str(path))
-    return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    parts: list[str] = [p.text for p in doc.paragraphs if p.text.strip()]
+    # PRD 的 API 清单/字段约束/错误码几乎都在表格里，paragraphs 不含表格文本
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            if any(cells):
+                parts.append("| " + " | ".join(cells) + " |")
+    return "\n".join(parts)
 
 
 def read_document(path: Path) -> str:
@@ -70,8 +79,12 @@ def read_document(path: Path) -> str:
         return _read_text_file(path)
     if suffix == ".pdf":
         return _read_pdf(path)
-    if suffix in {".docx", ".doc"}:
+    if suffix == ".docx":
         return _read_docx(path)
+    if suffix == ".doc":
+        raise ValueError(
+            f"不支持旧版 .doc 格式（{path.name}）：请先用 Word 另存为 .docx 再上传"
+        )
     raise ValueError(f"不支持的文件类型: {suffix}（支持: {sorted(SUPPORTED)}）")
 
 

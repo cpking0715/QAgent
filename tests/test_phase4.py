@@ -385,9 +385,10 @@ def test_case_batch_partial_llm_failure_does_not_abort(tmp_path):
     logs: list[str] = []
     runner = QAgentRunner(resolve_config(), FlakyLLM([1]), on_log=logs.append)
     cases = runner._generate_case_batches(rows, "treq", "plan", "risk")
-    # 单批失败被吞掉，不再拖垮整轮；缺行由 fill_missing_cases 兜底
+    # 单批失败被吞掉，不再拖垮整轮；缺行由 fill_missing_cases 兜底。
+    # 批次并行执行，首个失败的 LLM 调用来自哪个批次不确定，不能断言具体编号
     assert isinstance(cases, list)
-    assert any("批次 1/2 生成失败" in m for m in logs)
+    assert any("批次" in m and "生成失败" in m for m in logs)
     assert any("WARNING" in m for m in logs)
 
     logs2: list[str] = []

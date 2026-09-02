@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from qagent.agent.llm import LLMCancelled, LLMClient, OpenAILLM
-from qagent.agent.runner import JobCancelled, QAgentRunner
+from qagent.agent.runner import STOP_POINTS, JobCancelled, QAgentRunner
 from qagent.config import resolve_config
 from qagent.deliverables import list_deliverables
 from qagent.ingest import ingest, read_document
@@ -141,6 +141,11 @@ class QAgentService:
     def _llm(self) -> LLMClient:
         return self._llm_factory()
 
+    def shutdown(self) -> None:
+        """立即停止接收新任务并放弃排队中的执行（Ctrl+C / SIGTERM / docker stop）。"""
+        for pool in (self._pipeline, self._chat_pool):
+            pool.shutdown(wait=False, cancel_futures=True)
+
     # ── live 尾流：LLM delta → 内存缓冲 → _public 注入 → SSE 快照 diff 自动推送 ──
     def _live_clear(self, job_id: str) -> None:
         with self._live_lock:
@@ -239,25 +244,31 @@ class QAgentService:
     def start_run(
         self, job_id: str, from_step: str = "requirements", stop_after: str | None = None,
     ) -> dict:
-        meta = self.store.load(job_id)
-        if meta.status in {"running", "revising"}:
-            raise RuntimeError("任务正在运行")
         if from_step not in self._VALID_FROM:
             raise ValueError(f"无效起点: {from_step}（可选: {sorted(self._VALID_FROM)}）")
-        if from_step == "testcases" and not self.store.can_resume_from_matrix(job_id):
-            raise RuntimeError("尚未生成覆盖矩阵，不能只跑矩阵后")
-        self.store.clear_logs(job_id)
-        self._live_clear(job_id)
+        if stop_after is not None and stop_after not in STOP_POINTS:
+            raise ValueError(f"无效停止点: {stop_after}（可选: {sorted(STOP_POINTS)}）")
+        # 状态检查与置 running 必须在 job_lock 内完成：否则两个并发 run 请求
+        # 都能读到非运行态，第二个会在第一个跑完后把任务完整重跑一遍
+        lock = self.store.job_lock(job_id)
+        with lock:
+            meta = self.store.load(job_id)
+            if meta.status in {"running", "revising"}:
+                raise RuntimeError("任务正在运行")
+            if from_step == "testcases" and not self.store.can_resume_from_matrix(job_id):
+                raise RuntimeError("尚未生成覆盖矩阵，不能只跑矩阵后")
+            self.store.clear_logs(job_id)
+            self._live_clear(job_id)
 
-        def _mark(m) -> None:
-            m.status = "running"
-            m.from_step = from_step
-            m.error = None
-            m.cancel_requested = False
-            m.current_step = ""
-            m.awaiting_scope = False
+            def _mark(m) -> None:
+                m.status = "running"
+                m.from_step = from_step
+                m.error = None
+                m.cancel_requested = False
+                m.current_step = ""
+                m.awaiting_scope = False
 
-        self.store.update(job_id, _mark)
+            self.store.update(job_id, _mark)
         self._pipeline.submit(self._run_pipeline, job_id, from_step, stop_after)
         public = self.store.load(job_id).to_public()
         public["logs"] = self.store.recent_logs(job_id)
@@ -295,11 +306,41 @@ class QAgentService:
                     m.error = [str(exc)]
                     m.cancel_requested = False
 
-                self.store.update(job_id, _failed)
-                self.store.append_log(job_id, f"ERROR: {exc}")
+                try:
+                    self.store.update(job_id, _failed)
+                    self.store.append_log(job_id, f"ERROR: {exc}")
+                except Exception:
+                    # 异常处理器自身写盘失败（磁盘满等）不能再让异常逃出线程
+                    logger.exception("任务 %s 终态写入失败", job_id)
                 logger.exception("任务 %s 流水线失败", job_id)
             finally:
                 self._live_clear(job_id)
+                self._ensure_terminal(job_id)
+
+    def _ensure_terminal(self, job_id: str) -> None:
+        """兜底：任何路径退出后任务不得停留在 running/revising。
+
+        异常处理器自身出错（磁盘满/meta 损坏）时，上面 except 分支可能没写成
+        终态；这里复查一次，保证 SSE/UI 不会永远显示"生成中"。
+        """
+        try:
+            meta = self.store.load(job_id)
+        except Exception:
+            return  # 任务已删除或彻底不可读，无从兜底
+        if meta.status not in {"running", "revising"}:
+            return
+
+        def _force(m) -> None:
+            if m.status in {"running", "revising"}:
+                m.status = "failed"
+                m.error = m.error or ["任务异常终止，可用「补齐缺失产物」从断点继续"]
+                m.cancel_requested = False
+
+        try:
+            self.store.update(job_id, _force)
+            logger.warning("任务 %s 经兜底路径置为 failed", job_id)
+        except Exception:
+            logger.exception("任务 %s 兜底终态写入失败", job_id)
 
     def _run_pipeline_locked(
         self, job_id: str, from_step: str, stop_after: str | None = None,
@@ -462,11 +503,14 @@ class QAgentService:
                 raise RuntimeError("流水线运行中，稍后再审阅")
             if meta.status == "revising":
                 raise RuntimeError("正在处理上一条消息，请稍候")
+            prev_status = (
+                meta.status if meta.status in {"failed", "cancelled"} else "ready"
+            )
             content, context = self._review_material(job_id, target, safe)
             label = review_label(target, safe)
             self.store.update(job_id, lambda m: setattr(m, "status", "revising"))
             self.store.append_log(job_id, f"AI 审阅中：{label}")
-        self._chat_pool.submit(self._run_review, job_id, label, content, context)
+        self._chat_pool.submit(self._run_review, job_id, label, content, context, prev_status)
         return self.get_job(job_id)
 
     def _review_material(
@@ -497,7 +541,8 @@ class QAgentService:
         return content, context
 
     def _run_review(
-        self, job_id: str, label: str, content: str, context: list[tuple[str, str, str]],
+        self, job_id: str, label: str, content: str,
+        context: list[tuple[str, str, str]], prev_status: str = "ready",
     ) -> None:
         lock = self.store.job_lock(job_id)
         with lock:
@@ -513,7 +558,8 @@ class QAgentService:
                             m.status = "cancelled"
                             m.cancel_requested = False
                         else:
-                            m.status = "ready" if not m.awaiting_scope else "uploaded"
+                            # 审阅不改变任务本身的完成度：回到进入修订前的状态
+                            m.status = "uploaded" if m.awaiting_scope else prev_status
 
                 self.store.update(job_id, _mark)
 
@@ -577,10 +623,11 @@ class QAgentService:
                 raise RuntimeError("流水线运行中，稍后再对话")
             if meta.status == "revising":
                 raise RuntimeError("正在回复上一条消息")
+            prev_status = meta.status if meta.status in {"failed", "cancelled"} else "ready"
             self.store.update(job_id, lambda m: setattr(m, "status", "revising"))
             self.store.append_chat(job_id, "user", text)
             self.store.append_log(job_id, "正在回复…")
-        self._chat_pool.submit(self._run_chat, job_id, text)
+        self._chat_pool.submit(self._run_chat, job_id, text, prev_status)
         return self.get_job(job_id)
 
     def chat(self, job_id: str, message: str) -> dict:
@@ -599,18 +646,19 @@ class QAgentService:
                 raise RuntimeError("流水线运行中，稍后再对话")
             if meta.status == "revising":
                 raise RuntimeError("正在回复上一条消息")
+            prev_status = meta.status if meta.status in {"failed", "cancelled"} else "ready"
             self.store.update(job_id, lambda m: setattr(m, "status", "revising"))
-            result = self._chat_locked(job_id, text, persist_user=True)
+            result = self._chat_locked(job_id, text, persist_user=True, prev_status=prev_status)
         if result.get("rerun"):
             # 分段工作流：范围确认后先只生成测试需求
             stop = "test_requirements" if result["rerun"] == "requirements" else None
             return {**result, "job": self.start_run(job_id, result["rerun"], stop_after=stop)}
         return {**result, "job": self.get_job(job_id)}
 
-    def _run_chat(self, job_id: str, message: str) -> None:
+    def _run_chat(self, job_id: str, message: str, prev_status: str = "ready") -> None:
         lock = self.store.job_lock(job_id)
         with lock:
-            result = self._chat_locked(job_id, message, persist_user=False)
+            result = self._chat_locked(job_id, message, persist_user=False, prev_status=prev_status)
         if result.get("rerun"):
             try:
                 # 分段工作流：范围确认后先只生成测试需求，人工确认后再继续
@@ -622,7 +670,9 @@ class QAgentService:
                 self.store.append_chat(job_id, "assistant", msg)
                 logger.warning("任务 %s 对话后重跑失败: %s", job_id, exc)
 
-    def _chat_locked(self, job_id: str, message: str, persist_user: bool) -> dict:
+    def _chat_locked(
+        self, job_id: str, message: str, persist_user: bool, prev_status: str = "ready",
+    ) -> dict:
         if self.store.load(job_id).cancel_requested:
             def _cancelled(m) -> None:
                 m.status = "cancelled"
@@ -654,7 +704,8 @@ class QAgentService:
                     m.status = "cancelled"
                     m.cancel_requested = False
                 else:
-                    m.status = "ready" if not m.awaiting_scope else "uploaded"
+                    # 回到进入修订前的状态：failed 任务不会因一次对话被"洗白"成 ready
+                    m.status = "uploaded" if m.awaiting_scope else prev_status
 
         self.store.update(job_id, _finalize)
         return result
@@ -671,12 +722,12 @@ class QAgentService:
 
     def save_artifact(self, job_id: str, name: str, content: str) -> dict:
         """人工修改产物（分阶段确认工作流）：仅允许编辑 Markdown 类产物。"""
+        meta = self.store.load(job_id)
+        if meta.status in {"running", "revising"}:
+            raise RuntimeError("任务执行中，暂不能编辑产物；请先终止或等待完成")
         safe = Path(name).name
-        allowed = {
-            filename for filename in ARTIFACT_NAMES
-            if filename.endswith(".md") and filename != "test-requirements.md"
-        }
-        allowed.add("test-requirements.md")
+        # 产物全部是计划内的 Markdown 白名单（test-requirements 亦在其中）
+        allowed = {filename for filename in ARTIFACT_NAMES if filename.endswith(".md")}
         if safe not in allowed:
             raise ValueError(f"仅支持编辑 Markdown 产物: {sorted(allowed)}")
         text = (content or "").strip()
@@ -685,7 +736,10 @@ class QAgentService:
         path = self.store.output_dir(job_id) / safe
         if not path.is_file():
             raise FileNotFoundError(safe)
-        path.write_text(content, encoding="utf-8")
+        # 原子写：写一半崩溃/断电不会留下半截产物
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
         if safe == "test-requirements.md":
             # 需求导图随正文更新
             try:

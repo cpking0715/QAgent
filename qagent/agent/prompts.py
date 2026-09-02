@@ -392,10 +392,11 @@ def build_testcases_prompt(
         config, test_requirements_text, test_plan_text, risk_text, requirement_ids,
     )
 
-    user = f"""请生成完整的 testcases.md。
+    user = f"""请生成 testcases.md（本批）。
 
-【覆盖依据优先级】coverage-matrix.md > test-requirements.md 清单 > test-plan R 条目 > risk.md。
-测试需求第 3~5 节每个要点至少 1 条用例；第 4 节每个 API 至少成功+失败各 1 条。
+【覆盖依据优先级】本批矩阵切片 > test-requirements.md 清单 > test-plan R 条目 > risk.md。
+本批以矩阵切片为准：切片内每个场景恰好 1 条用例，把切片场景写深写透；
+测试需求/方案中切片外的要点由其它批次负责，本批禁止补写切片外用例。
 
 {_quality_guide(config)}
 
@@ -417,14 +418,15 @@ def build_testcases_prompt(
 {example}
 
 硬性要求：
-1. 每个 R 至少 1 条用例；测试需求清单项不得遗漏
-2. API/边界/异常清单必须有对应用例
-3. 只输出 testcases.md 正文
+1. 切片涉及的每个 R 至少 1 条用例；切片内的清单要点不得遗漏
+2. 切片内的 API/边界/异常场景必须有对应用例
+3. 只输出 testcases.md 正文（本批用例，无需拼其它批次）
 4. 矩阵切片每一行恰好 1 条用例，总数必须等于切片行数；禁止多写、禁止切片外用例；expected 必须能对应行内判定方式
 5. **禁止**用 `- id:` YAML 列表；每个用例单独一个已闭合的 ```yaml 块，块内是映射（以 `id:` 开头）
 6. `requirement_ref` 只能填方案中的 R 编号（如 R1），禁止填 SC- / F / A / B / PRE
 7. `title` 必须以场景ID开头，例如 `SC-001 未注册手机号正确注册`
-8. `steps` / `expected` 里不要用反引号；JSON 或含 `{{` `}}` 的文本必须写成双引号字符串
+8. `id` 必须与场景一一对应：SC-001 → `TC-SC-001`、SC-012 → `TC-SC-012`，禁止自拟 TC-模块缩写编号
+9. `steps` / `expected` 里不要用反引号；JSON 或含 `{{` `}}` 的文本必须写成双引号字符串
 """
     return SYSTEM, user
 
