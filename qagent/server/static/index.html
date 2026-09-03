@@ -1487,6 +1487,7 @@ function showWelcome() {
 }
 let jobsSig = "";
 let jobSearchTimer = 0;
+let staleServerWarned = false;
 async function refreshJobs(force) {
   if (SHARE) return;  // 只读分享视图没有任务列表
   const q = $("jobSearch").value.trim();
@@ -1499,6 +1500,13 @@ async function refreshJobs(force) {
     return; // 列表拉取失败不打断当前视图；下次交互会重试
   }
   const jobs = data.jobs || [];
+  if (data.total == null && !staleServerWarned) {
+    // 旧后端特征：/api/jobs 不支持 limit/q、不返回 total。
+    // 页面 HTML 热加载但 Python 代码不热加载——git pull 后未重启服务
+    // 就会出现"新页面 + 旧接口"，把无声失效变成明确指引
+    staleServerWarned = true;
+    if (q) toast("检测到服务端是旧版本（qagent serve 未重启），搜索/分页不可用——请重启服务后刷新页面", "err");
+  }
   const total = data.total != null ? data.total : jobs.length;
   $("jobsTotal").textContent = total > jobs.length
     ? `显示最近 ${jobs.length} / 共 ${total} 个（可搜索缩小范围）`
