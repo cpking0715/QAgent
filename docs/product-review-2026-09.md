@@ -123,15 +123,17 @@
 - ~~stub 占比护栏 + qa-review 低置信度标注~~ → 已完成（WEAK 标注 + 生成路径硬门禁）；
 - ~~`qagent jobs prune` 清理 CLI~~ → 已完成（dry-run 默认）。
 
-### 近期（1-2 周）——可靠性尾巴 + 数据地基
+### 近期（1-2 周）——可靠性尾巴 + 数据地基（✅ 已全部完成，见 §6 第三迭代）
 
-| 项 | 完成判据 | 依赖/说明 |
+| 项 | 完成判据 | 状态 |
 |---|---|---|
-| 任务列表分页/搜索 API | `/api/jobs` 支持 `limit/offset/q`，千级任务下列表 P95 < 200ms；前端侧栏跟进 | 目录扫描改按 mtime 缓存一并做 |
-| chat.jsonl 增量读取 | 按 `since` 游标/行数增量，长会话不再整文件重解析 | SSE 载荷可顺势瘦身（P2-14 的 steps 元数据下发可搭车） |
-| **最小运行指标落盘** | 每次 run 记录 token 用量、各步耗时、批次成功率、stub 占比（JSON 落 jobs 目录即可，先不做 UI） | **决策地基**：sliced 转正、stub 阈值与批次大小调优都等这份数据 |
-| 安全审计 + IDOR 决策 | 跑一次完整深度扫描出结论；明确"单口令共享池"边界并文档化，落地任务级**只读分享**（导出只读链接给评审人，低成本高价值） | Mimosa 两次提示无完整扫描结论；评审修复 ≠ 整体安全承诺 |
-| CI 矩阵补齐 | CI 覆盖 Python 3.9 / 3.12（与 README 承诺一致）；Windows runner 视 GitLab 资源可选 | 当前仅 python:3.11 单容器 |
+| 任务列表分页/搜索 API | `/api/jobs` 支持 `limit/offset/q`，只对返回页做逐任务装饰；前端侧栏搜索框 + 总数提示 | ✅ |
+| chat.jsonl 增量读取 | 字节游标增量解析，长会话不再整文件重解析；追加前补换行防半截行粘行 | ✅ |
+| 最小运行指标落盘 | 每次 run 落 `run-metrics.json`（步骤耗时、批次成功率、stub 占比、LLM 调用/token/字符量），失败/取消也记录 | ✅ |
+| 安全审计 + IDOR 决策 | 深度扫描已出封印结论（见 §6）；IDOR 决策=维持单口令共享池 + 新增**任务级只读分享**（分享凭证仅授予详情/产物/输入预览三个只读端点，可撤销） | ✅ |
+| CI 矩阵补齐 | `.gitlab-ci.yml` parallel matrix 覆盖 Python 3.9 / 3.11 / 3.12 | ✅ |
+
+后续动作顺延至中期清单。
 
 ### 中期（1-2 月）——质量、规模与协作入口
 
@@ -182,3 +184,16 @@
 | 死代码 | 移除 `build_qa_review_prompt`（连同其测试）、`merge_documents_legacy`、`_START_CHOICES`、`_SC_IN_TEXT` |
 
 > 第二迭代涉及文件：`qagent/agent/{prompts,runner}.py`、`qagent/{parsing,validation,rules,config,cli}.py`、`qagent/server/{service,app,feishu,jobs}.py`、`qagent/server/static/index.html`、`templates/rules.yaml`、`qagent.yaml`、`skills/qa-orchestrator/templates/rules.yaml`、`tests/`。
+
+## 7. 第三迭代记录（2026-09-03，近期路线图五项全部落地）
+
+| 主题 | 内容 | 回归 |
+|---|---|---|
+| 分页/搜索 | `list_jobs` 支持 `limit/offset/q`（标题/ID 过滤），只对返回页做逐任务装饰；`/api/jobs` 返回 `{jobs, total}` 向后兼容；前端侧栏搜索框（防抖）+ 总数提示 | `test_iteration3.py` |
+| chat 增量读取 | `load_chat` 改字节游标：只解析上次消费位置之后的新增完整行，游标不越过半截行；`append_chat` 追加前补换行，杜绝崩溃半截行把后续消息粘行吞掉 | 同上 |
+| 运行指标落盘 | `OpenAILLM.stats`（调用/失败/字符量/token usage，重试不重复计数）+ runner 步骤计时/批次成功度/stub 与用例计数；服务层无论成功失败落 `run-metrics.json` | 同上 |
+| 只读分享 | `POST/DELETE /api/jobs/{id}/share` 生成/撤销 token；分享凭证仅授予任务详情（脱敏视图，无 owner/日志）、产物下载、输入预览三个只读 GET；写端点绝不接受；前端分享模式（隐藏全部可变入口 + 横幅）与"复制/撤销分享"菜单 | 同上 + 浏览器冒烟 |
+| 安全审计 | Mimosa 深度扫描完成：`findingCount: 0`，封印 `sha256:34cb…93f3`（scanId `scan-2026-09-03T10-02-04.093Z-ef64a576dbfa`）。**结论有边界**：static_only、依赖覆盖 not_applicable，不构成整体安全保证 |
+| CI 矩阵 | parallel matrix：Python 3.9 / 3.11 / 3.12，兑现 README 的 3.9+ 承诺 |
+
+冒烟中发现并当场修复：分享视图下拉预览输入文档 401（inputs 端点加入分享白名单）、前端 `q` 变量块级作用域引用错误（搜索签名构建越界）。

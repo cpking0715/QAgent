@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
+import json
 import logging
 import os
 import platform
 import re
 import subprocess
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
@@ -224,14 +227,63 @@ class QAgentService:
     def get_job(self, job_id: str) -> dict:
         return self._public(job_id)
 
-    def list_jobs(self, owner: str | None = None) -> list[dict]:
+    def list_jobs(
+        self, owner: str | None = None,
+        limit: int | None = None, offset: int = 0, q: str | None = None,
+    ) -> dict:
+        """任务列表：支持关键词搜索与分页；只对返回页做逐任务装饰（stat/日志）。"""
+        metas = self.store.list_jobs(owner)
+        needle = (q or "").strip().lower()
+        if needle:
+            metas = [
+                m for m in metas
+                if needle in (m.title or "").lower() or needle in m.id.lower()
+            ]
+        total = len(metas)
+        if offset > 0:
+            metas = metas[offset:]
+        if limit is not None and limit > 0:
+            metas = metas[:limit]
         out = []
-        for meta in self.store.list_jobs(owner):
+        for meta in metas:
             item = meta.to_public()
             item["logs"] = self.store.recent_logs(meta.id)
             item["can_resume_cases"] = self.store.can_resume_from_matrix(meta.id)
             out.append(item)
-        return out
+        return {"jobs": out, "total": total}
+
+    def get_job_shared(self, job_id: str, token: str) -> dict | None:
+        """只读分享视图：token 不匹配返回 None；剥离归属/飞书绑定/日志等敏感字段。"""
+        meta = self.store.load(job_id)  # 不存在抛 FileNotFoundError
+        if not token or not meta.share_token:
+            return None
+        if not hmac.compare_digest(token.encode("utf-8"), meta.share_token.encode("utf-8")):
+            return None
+        data = _public_job(self.store, job_id)
+        for key in ("owner", "feishu_chat_id", "feishu_user_id", "share_token", "logs"):
+            data.pop(key, None)
+        data["shared_view"] = True
+        return data
+
+    def share_access(self, job_id: str, token: str) -> bool:
+        """产物下载等只读端点的分享凭证校验。"""
+        try:
+            meta = self.store.load(job_id)
+        except (FileNotFoundError, ValueError):
+            return False
+        if not token or not meta.share_token:
+            return False
+        return hmac.compare_digest(token.encode("utf-8"), meta.share_token.encode("utf-8"))
+
+    def create_share(self, job_id: str) -> dict:
+        """创建/复用只读分享 token。"""
+        token = uuid.uuid4().hex
+        self.store.update(job_id, lambda m: setattr(m, "share_token", token))
+        return {"share_token": token}
+
+    def revoke_share(self, job_id: str) -> dict:
+        self.store.update(job_id, lambda m: setattr(m, "share_token", None))
+        return {"ok": True}
 
     def delete_job(self, job_id: str) -> None:
         self.store.delete(job_id)
@@ -290,9 +342,10 @@ class QAgentService:
 
     def _run_pipeline(self, job_id: str, from_step: str, stop_after: str | None = None) -> None:
         lock = self.store.job_lock(job_id)
+        holder: dict = {"metrics": None}
         with lock:
             try:
-                self._run_pipeline_locked(job_id, from_step, stop_after)
+                self._run_pipeline_locked(job_id, from_step, stop_after, holder)
             except (JobCancelled, LLMCancelled):
                 def _cancelled(m) -> None:
                     m.status = "cancelled"
@@ -318,6 +371,27 @@ class QAgentService:
             finally:
                 self._live_clear(job_id)
                 self._ensure_terminal(job_id)
+                self._write_run_metrics(job_id, from_step, stop_after, holder.get("metrics"))
+
+    def _write_run_metrics(
+        self, job_id: str, from_step: str, stop_after: str | None,
+        metrics: dict | None,
+    ) -> None:
+        """运行指标落盘（run-metrics.json）：成功/失败/取消都记录，可观测地基。"""
+        if not metrics:
+            return
+        metrics = dict(metrics)
+        metrics["from_step"] = from_step
+        metrics["stop_after"] = stop_after
+        try:
+            metrics["status"] = self.store.load(job_id).status
+        except Exception:
+            pass
+        path = self.store.job_dir(job_id) / "run-metrics.json"
+        try:
+            path.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            logger.warning("任务 %s 运行指标写入失败", job_id)
 
     def _ensure_terminal(self, job_id: str) -> None:
         """兜底：任何路径退出后任务不得停留在 running/revising。
@@ -346,6 +420,7 @@ class QAgentService:
 
     def _run_pipeline_locked(
         self, job_id: str, from_step: str, stop_after: str | None = None,
+        holder: dict | None = None,
     ) -> None:
         if self.store.load(job_id).cancel_requested:
             raise JobCancelled("用户终止")
@@ -400,9 +475,14 @@ class QAgentService:
             config, llm, on_log=on_log, should_cancel=should_cancel,
             on_step=on_step, on_progress=on_progress,
         )
-        result = runner.run(
-            compiled, start_from=from_step, stop_after=stop_after,
-        )
+        try:
+            result = runner.run(
+                compiled, start_from=from_step, stop_after=stop_after,
+            )
+        finally:
+            # 失败/取消路径也持有指标快照（run() 的 finally 已落 _last_metrics）
+            if holder is not None:
+                holder["metrics"] = getattr(runner, "_last_metrics", None) or {}
         if self.store.load(job_id).cancel_requested:
             raise JobCancelled("用户终止")
         self.store.update(job_id, lambda m: setattr(m, "case_count", result.case_count))

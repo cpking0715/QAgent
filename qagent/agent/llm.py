@@ -71,6 +71,13 @@ class OpenAILLM:
         # 可由服务层注入：流式 delta 回调，实现生成过程实时可见（尾流/思考区）
         self.on_content_delta: "Callable[[str], None] | None" = None
         self.on_thinking_delta: "Callable[[str], None] | None" = None
+        # 运行指标：调用/失败次数、字符量与网关返回的 token 用量（可观测地基）
+        self.stats: dict[str, int] = {
+            "calls": 0, "failures": 0,
+            "prompt_chars": 0, "completion_chars": 0,
+            "prompt_tokens": 0, "completion_tokens": 0,
+        }
+        self._last_usage: dict = {}
 
     def _complete_once(self, system: str, user: str) -> str:
         if not self.api_key:
@@ -121,6 +128,10 @@ class OpenAILLM:
             choice = body["choices"][0]
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(f"LLM 响应格式异常: {body}") from exc
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            # 供 complete() 在成功那一次累计（重试不重复计数）
+            self._last_usage = usage
         content = (choice.get("message") or {}).get("content")
         if not content or not str(content).strip():
             # content 为 null（内容过滤/截断的常见表现）按可重试错误处理
@@ -158,6 +169,9 @@ class OpenAILLM:
                     continue
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
+                if isinstance(chunk.get("usage"), dict):
+                    # 网关在流末尾附带 usage 时捕获（无 stream_options 也能拿到就算 bonus）
+                    self._last_usage = chunk["usage"]
                 delta = choice.get("delta") or {}
                 thinking = delta.get("reasoning_content")
                 if thinking:
@@ -183,10 +197,20 @@ class OpenAILLM:
         """单次请求走 _complete_once；可重试错误按指数退避重试，全局信号量限流。"""
         retries = max(0, self.config.retries)
         for attempt in range(retries + 1):
+            self.stats["calls"] += 1
             try:
                 with _llm_gate():
-                    return self._complete_once(system, user)
+                    text = self._complete_once(system, user)
+                usage = self._last_usage or {}
+                self.stats["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                self.stats["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                self.stats["prompt_chars"] += len(system) + len(user)
+                self.stats["completion_chars"] += len(text)
+                return text
+            except LLMCancelled:
+                raise
             except RuntimeError as exc:
+                self.stats["failures"] += 1
                 if attempt >= retries or not _is_retryable(str(exc)):
                     raise
                 time.sleep(self.config.backoff_seconds * (2 ** attempt))
@@ -212,13 +236,21 @@ class MockLLM:
     def __init__(self, responses: dict[str, str] | None = None) -> None:
         self._responses = responses or {}
         self.calls: list[tuple[str, str]] = []
-        # 与 OpenAILLM 同名可注入回调，保持服务层注入逻辑对 Mock 一致
+        # 与 OpenAILLM 同名可注入回调/统计，保持服务层注入逻辑对 Mock 一致
         self.on_content_delta: "Callable[[str], None] | None" = None
         self.on_thinking_delta: "Callable[[str], None] | None" = None
+        self.stats: dict[str, int] = {
+            "calls": 0, "failures": 0,
+            "prompt_chars": 0, "completion_chars": 0,
+            "prompt_tokens": 0, "completion_tokens": 0,
+        }
 
     def complete(self, system: str, user: str) -> str:
         self.calls.append((system, user))
         text = self._resolve(system, user)
+        self.stats["calls"] += 1
+        self.stats["prompt_chars"] += len(system) + len(user)
+        self.stats["completion_chars"] += len(text)
         if text and self.on_content_delta is not None:
             self.on_content_delta(text)
         return text

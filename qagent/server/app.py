@@ -174,25 +174,60 @@ def create_handler(service: QAgentService):
             if path == "/health":
                 _json(self, 200, {"ok": True})
                 return
-            owner = self._auth()
-            if owner is None:
-                return
+            # 只读分享兜底：仅任务详情/产物下载/输入文档预览三个只读端点
+            # 接受 share token；写操作绝不接受分享凭证。
+            # 注意用 self.headers（大小写不敏感取头）
+            ok, owner = authorize(_headers(self))
+            shared_token = ""
+            if not ok:
+                parts_probe = path.split("/")
+                share_token = (parse_qs(parsed.query).get("share") or [""])[0] \
+                    or self.headers.get("X-QAgent-Share", "")
+                shareable = (
+                    len(parts_probe) == 6 and parts_probe[1:3] == ["api", "jobs"]
+                    and parts_probe[4] in {"artifacts", "inputs"}
+                ) or (len(parts_probe) == 4 and parts_probe[1:3] == ["api", "jobs"])
+                if share_token and shareable and service.share_access(parts_probe[3], share_token):
+                    owner = "__shared__"
+                    shared_token = share_token
+                else:
+                    _json(self, 401, {"error": "未授权"})
+                    return
             if path == "/api/settings":
                 _json(self, 200, public_llm_settings())
                 return
             if path == "/api/jobs":
-                _json(self, 200, {"jobs": service.list_jobs(
+                try:
+                    query = parse_qs(parsed.query)
+                    limit = int((query.get("limit") or ["0"])[0] or 0)
+                    offset = int((query.get("offset") or ["0"])[0] or 0)
+                except ValueError:
+                    _json(self, 400, {"error": "limit/offset 必须是整数"})
+                    return
+                result = service.list_jobs(
                     owner if owner != "anonymous" else None,
-                )})
+                    limit=limit or None,
+                    offset=max(0, offset),
+                    q=(query.get("q") or [None])[0],
+                )
+                _json(self, 200, result)
                 return
             parts = path.split("/")
             if len(parts) == 4 and parts[1:3] == ["api", "jobs"]:
                 try:
-                    _json(self, 200, service.get_job(parts[3]))
+                    if owner == "__shared__":
+                        job = service.get_job_shared(parts[3], shared_token)
+                        if job is None:
+                            _json(self, 403, {"error": "分享链接无效或已撤销"})
+                            return
+                    else:
+                        job = service.get_job(parts[3])
                 except FileNotFoundError as exc:
                     _json(self, 404, {"error": str(exc)})
                 except ValueError as exc:
                     _json(self, 400, {"error": str(exc)})
+                else:
+                    _json(self, 200, job)
                 return
             if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "events":
                 self._sse_events(parts[3], parsed.query)
@@ -351,6 +386,15 @@ def create_handler(service: QAgentService):
                 except (RuntimeError, ValueError) as exc:
                     _json(self, 400, {"error": str(exc)})
                 return
+            if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "share":
+                # POST /api/jobs/{id}/share —— 创建/返回只读分享 token
+                try:
+                    _json(self, 200, service.create_share(parts[3]))
+                except FileNotFoundError as exc:
+                    _json(self, 404, {"error": str(exc)})
+                except (RuntimeError, ValueError) as exc:
+                    _json(self, 400, {"error": str(exc)})
+                return
             self.send_error(404)
 
         def do_PUT(self):
@@ -400,6 +444,18 @@ def create_handler(service: QAgentService):
                     _json(self, 400, {"error": str(exc)})
                     return
                 _json(self, 200, {"ok": True, "id": parts[3]})
+                return
+            if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "share":
+                # DELETE /api/jobs/{id}/share —— 撤销只读分享
+                try:
+                    result = service.revoke_share(parts[3])
+                except FileNotFoundError as exc:
+                    _json(self, 404, {"error": str(exc)})
+                    return
+                except (RuntimeError, ValueError) as exc:
+                    _json(self, 400, {"error": str(exc)})
+                    return
+                _json(self, 200, result | {"id": parts[3]})
                 return
             self.send_error(404)
 

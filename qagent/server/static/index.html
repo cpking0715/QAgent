@@ -100,6 +100,15 @@
       margin: 14px 8px 6px; color: var(--faint); font-size: 11px; font-weight: 500;
       letter-spacing: .06em;
     }
+    #jobSearch {
+      width: calc(100% - 16px); margin: 4px 8px 2px; padding: 6px 10px;
+      background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r-m);
+      color: var(--text); font-size: 12.5px;
+    }
+    #jobSearch:focus { outline: none; border-color: var(--accent-line); }
+    #jobsTotal {
+      margin: 4px 8px 0; color: var(--faint); font-size: 11px; font-family: var(--mono);
+    }
     .job {
       padding: 8px 8px 8px 12px; border-radius: var(--r-m); cursor: pointer;
       display: flex; align-items: center; gap: 6px;
@@ -650,6 +659,16 @@
     }
     /* 移动端：侧栏收进汉堡抽屉，「新对话」不再不可达 */
     .mobile-bar { display: none; }
+    /* 只读分享模式：隐藏一切可变入口，仅保留浏览 */
+    body.shared .sidebar, body.shared .mobile-bar, body.shared .composer-wrap,
+    body.shared .more, body.shared #editArtifact, body.shared #reviewBtn,
+    body.shared .open-editor { display: none !important; }
+    .share-banner {
+      display: none; padding: 6px 14px; font-size: 12.5px;
+      background: var(--accent-soft); color: var(--text);
+      border-bottom: 1px solid var(--accent-line);
+    }
+    body.shared .share-banner { display: block; }
     @media (max-width: 900px) {
       .hsplit, .side-split { display: none; }
       .sidebar {
@@ -693,6 +712,8 @@
     <button class="new-chat" id="newChat"><svg class="svg-i" aria-hidden="true"><use href="#i-plus"/></svg>新对话</button>
     <div class="hist">
       <h4>历史任务</h4>
+      <input id="jobSearch" type="search" placeholder="搜索任务标题…" autocomplete="off">
+      <div id="jobsTotal"></div>
       <div id="jobs"></div>
     </div>
     <div class="side-foot">
@@ -700,6 +721,7 @@
     </div>
   </aside>
   <section class="stage">
+    <div class="share-banner">只读分享 · 该页面为任务快照视图，如需修改请联系任务创建者</div>
     <div class="mobile-bar">
       <button class="icon-btn" id="menuBtn" type="button" title="任务列表" aria-label="打开任务列表"><svg class="svg-i" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg></button>
       <span class="mb-title" id="mbTitle">QAgent</span>
@@ -720,6 +742,8 @@
             <button type="button" id="runFromRisk" hidden>从风险开始重生成</button>
             <button type="button" id="runFromMatrix" hidden>从覆盖矩阵开始重生成</button>
             <button type="button" id="runCases">只重生成用例（复用矩阵）</button>
+            <button type="button" id="shareBtn">复制只读分享链接</button>
+            <button type="button" id="shareRevokeBtn">撤销只读分享</button>
             <button type="button" id="toggleDrawer">产物预览</button>
           </div>
         </div>
@@ -803,6 +827,12 @@
 const $ = id => document.getElementById(id);
 const ic = n => `<svg class="svg-i" aria-hidden="true"><use href="#${n}"/></svg>`;
 const STATUS = { uploaded: "待生成", running: "生成中", ready: "已完成", revising: "修订中", failed: "失败", cancelled: "已终止" };
+// 只读分享模式：URL 带 ?job=<id>&share=<token> 时进入（不可写，无任务列表）
+const SHARE = (() => {
+  const p = new URLSearchParams(location.search);
+  const job = p.get("job"), token = p.get("share");
+  return job && token ? { job, token } : null;
+})();
 let current = null, timer = null, pending = [], queuedChat = "", queuedChatFor = null, jobBusy = false;
 let evtSource = null, lastListAt = 0;
 let lastJob = null, logsExpanded = false, reviewingKey = null;
@@ -936,6 +966,7 @@ function headers() {
   const h = {};
   const token = localStorage.getItem("qagent_token") || "";
   if (token) h["Authorization"] = "Bearer " + token;
+  if (SHARE) h["X-QAgent-Share"] = SHARE.token;  // 只读分享凭证
   return h;
 }
 async function api(path, opt={}, retried) {
@@ -1455,17 +1486,26 @@ function showWelcome() {
   refreshJobs();
 }
 let jobsSig = "";
-async function refreshJobs() {
+let jobSearchTimer = 0;
+async function refreshJobs(force) {
+  if (SHARE) return;  // 只读分享视图没有任务列表
+  const q = $("jobSearch").value.trim();
   let data;
   try {
-    data = await api("/api/jobs");
+    const params = new URLSearchParams({limit: "200"});
+    if (q) params.set("q", q);
+    data = await api("/api/jobs?" + params);
   } catch (e) {
     return; // 列表拉取失败不打断当前视图；下次交互会重试
   }
   const jobs = data.jobs || [];
+  const total = data.total != null ? data.total : jobs.length;
+  $("jobsTotal").textContent = total > jobs.length
+    ? `显示最近 ${jobs.length} / 共 ${total} 个（可搜索缩小范围）`
+    : (total ? `共 ${total} 个` : "");
   // 签名未变不重建 DOM：保住滚动位置与 hover 态，SSE 高频刷新时省 CPU
-  const sig = jobs.map(j => [j.id, j.status, j.case_count, Object.keys(j.artifacts || {}).length, j.title].join("|")).join(";");
-  if (sig === jobsSig) return;
+  const sig = q + "#" + total + ";" + jobs.map(j => [j.id, j.status, j.case_count, Object.keys(j.artifacts || {}).length, j.title].join("|")).join(";");
+  if (sig === jobsSig && !force) return;
   jobsSig = sig;
   const groups = { "今天": [], "昨天": [], "更早": [] };
   for (const j of jobs) groups[dayBucket(j.created_at)].push(j);
@@ -1545,6 +1585,13 @@ async function select(id) {
     j = await api("/api/jobs/"+id);
   } catch (e) {
     if (current !== id) return;
+    if (SHARE) {
+      // 分享视图失败（链接失效/撤销/任务删除）：不弹任务列表的欢迎页
+      $("threadBar").hidden = true;
+      $("pipeLive").hidden = true;
+      $("msgs").innerHTML = `<div class="welcome"><h1>分享链接无效</h1><p>${esc(e.message || "链接已失效或被撤销，请联系任务创建者重新分享")}</p></div>`;
+      return;
+    }
     if (e.status === 404) {
       toast("任务不存在或已被删除", "err");
       return showWelcome();
@@ -1740,6 +1787,10 @@ async function run(from, stop) {
 
 $("newChat").onclick = showWelcome;
 $("newChatM").onclick = () => { closeSideNav(); showWelcome(); };
+$("jobSearch").oninput = () => {
+  clearTimeout(jobSearchTimer);
+  jobSearchTimer = setTimeout(() => refreshJobs(true), 300);
+};
 $("pick").onclick = () => $("files").click();
 $("files").onchange = () => { addFiles($("files").files); $("files").value = ""; };
 $("chatText").oninput = () => {
@@ -1870,6 +1921,40 @@ $("saveSettings").onclick = async () => {
   }
 };
 
+$("shareBtn").onclick = async () => {
+  $("moreBox").classList.remove("open");
+  if (!current) return;
+  try {
+    const data = await api(`/api/jobs/${current}/share`, {method: "POST"});
+    const url = `${location.origin}/?job=${current}&share=${data.share_token}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("只读分享链接已复制，发给评审人即可在线查看产物");
+    } catch (e) {
+      // 剪贴板不可用（非安全上下文）：弹窗展示，手动复制
+      await uiDialog({title: "只读分享链接（请手动复制）", message: url, okText: "好"});
+    }
+  } catch (e) {
+    toast(e.message || "创建分享失败", "err");
+  }
+};
+$("shareRevokeBtn").onclick = async () => {
+  $("moreBox").classList.remove("open");
+  if (!current) return;
+  const ok = await uiDialog({
+    title: "撤销只读分享",
+    message: "撤销后已发出的分享链接将立即失效。",
+    okText: "撤销", danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/jobs/${current}/share`, {method: "DELETE"});
+    toast("分享已撤销");
+  } catch (e) {
+    toast(e.message || "撤销失败", "err");
+  }
+};
+
 const box = $("composer");
 ["dragenter","dragover"].forEach(name => box.addEventListener(name, e => { e.preventDefault(); box.classList.add("drag"); }));
 box.addEventListener("dragleave", e => { e.preventDefault(); box.classList.remove("drag"); });
@@ -1969,7 +2054,16 @@ document.addEventListener("keydown", e => {
   closeSideNav();
 });
 
-showWelcome();
+if (SHARE) {
+  // 只读分享：直接打开目标任务，隐藏可变入口（CSS 按 body.shared 生效）
+  document.body.classList.add("shared");
+  select(SHARE.job).catch(e => {
+    $("msgs").innerHTML = `<div class="welcome"><h1>分享链接无效</h1><p>${esc(e.message || "链接已失效或被撤销")}</p></div>`;
+    $("threadBar").hidden = true;
+  });
+} else {
+  showWelcome();
+}
 </script>
 </body>
 </html>

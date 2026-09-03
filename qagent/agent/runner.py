@@ -6,7 +6,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -144,6 +144,7 @@ class RunResult:
     errors: list[str] = field(default_factory=list)
     steps_completed: list[str] = field(default_factory=list)
     stopped_after: str | None = None  # 分段模式：本次执行到该步骤后停下
+    metrics: dict = field(default_factory=dict)  # 运行指标（可观测落盘用）
 
 
 # 流水线步骤间的共享状态（状态机各步骤方法读写）
@@ -194,6 +195,9 @@ class QAgentRunner:
         self._should_cancel = should_cancel or (lambda: False)
         self._on_step = on_step
         self._on_progress = on_progress
+        # 运行指标（run() 初始化，finally 落快照；可观测地基）
+        self._metrics: dict = {"started_at": "", "steps": {}, "batches": {}}
+        self._last_metrics: dict = {}
 
     def _stepno(self, step: PipelineStep) -> int:
         return STEP_ORDER.index(step) + 1
@@ -257,6 +261,8 @@ class QAgentRunner:
         if added > 0:
             self._log(f"  脚本补齐 {added} 条用例（批次缺失或需求未挂上）")
         stubs = sum(1 for c in cases if is_stub_case(c))
+        self._metrics["stub_cases"] = stubs
+        self._metrics["case_count"] = len(cases)
         if stubs:
             self._log(
                 f"  质量提示：{stubs}/{len(cases)} 条为脚本兜底占位"
@@ -328,6 +334,10 @@ class QAgentRunner:
                 done += 1
                 self._notify_progress(f"已完成 {done}/{total} 批")
                 self._log(f"  矩阵批次 {index}/{total} 解析到 {len(rows or [])} 行")
+        self._metrics["batches"]["matrix"] = {
+            "total": total,
+            "failed": sum(1 for i in range(1, total + 1) if by_index.get(i) is None),
+        }
         if all(by_index.get(i) is None for i in range(1, total + 1)):
             raise RuntimeError(f"覆盖矩阵 {total} 个批次全部生成失败")
 
@@ -400,6 +410,7 @@ class QAgentRunner:
                     continue
                 self._log(f"  批次 {index}/{total} 保留 {len(incoming)} 条（一行一条）")
                 cases = merge_cases(cases, incoming)
+        self._metrics["batches"]["cases"] = {"total": total, "failed": failed}
         if failed == total:
             raise RuntimeError(f"用例生成 {total} 个批次全部失败")
         if failed:
@@ -514,6 +525,46 @@ class QAgentRunner:
         start_from: str = "requirements",
         stop_after: str | None = None,
     ) -> RunResult:
+        """公开入口：初始化运行指标并执行流水线。
+
+        无论成功/失败/取消，self._last_metrics 都会持有本次指标快照，
+        供服务层落盘 run-metrics.json（可观测地基）。
+        """
+        self._metrics = {
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "steps": {},
+            "batches": {},
+            "case_count": 0,
+            "stub_cases": 0,
+        }
+        self._metrics_t0 = time.perf_counter()
+        try:
+            result = self._run_impl(requirement_path, start_from, stop_after)
+            result.metrics = self._snapshot_metrics()
+            return result
+        finally:
+            self._last_metrics = self._snapshot_metrics()
+
+    def _snapshot_metrics(self) -> dict:
+        metrics = dict(self._metrics)
+        metrics["duration_seconds"] = round(time.perf_counter() - self._metrics_t0, 3)
+        metrics["llm"] = dict(getattr(self.llm, "stats", {}) or {})
+        return metrics
+
+    def _timed(self, key: str, fn, *args):
+        """步骤计时包装：失败也记录耗时（ finally 保证）。"""
+        t0 = time.perf_counter()
+        try:
+            return fn(*args)
+        finally:
+            self._metrics["steps"][key] = round(time.perf_counter() - t0, 3)
+
+    def _run_impl(
+        self,
+        requirement_path: Path,
+        start_from: str = "requirements",
+        stop_after: str | None = None,
+    ) -> RunResult:
         requirement_path = requirement_path.resolve()
         requirement_text = requirement_path.read_text(encoding="utf-8")
         if stop_after is not None and stop_after not in STOP_POINTS:
@@ -594,22 +645,22 @@ class QAgentRunner:
 
         if reached("test_requirements"):
             if not (auto_keep and reuse_existing("test_requirements")):
-                self._step_requirements(state, requirement_text, requirement_path, result)
+                self._timed("test_requirements", self._step_requirements, state, requirement_text, requirement_path, result)
             if halted("test_requirements"):
                 return result
         if reached("test_plan"):
             if not (auto_keep and reuse_existing("test_plan")):
-                self._step_plan(state, requirement_text, result)
+                self._timed("test_plan", self._step_plan, state, requirement_text, result)
             if halted("test_plan"):
                 return result
         if reached("risk"):
             if not (auto_keep and reuse_existing("risk")):
-                self._step_risk(state, result)
+                self._timed("risk", self._step_risk, state, result)
             if halted("risk"):
                 return result
         if reached("coverage_matrix"):
             if not (auto_keep and reuse_existing("coverage_matrix")):
-                if not self._step_matrix(state, result):
+                if not self._timed("coverage_matrix", self._step_matrix, state, result):
                     return result
             if halted("coverage_matrix"):
                 return result
@@ -627,15 +678,16 @@ class QAgentRunner:
                     self._log(f"用例已存在（{len(existing)} 条），复用并直接评审/校验/导出")
                     reuse_cases = True
         if not reuse_cases:
-            self._step_testcases(state, result)
+            self._timed("testcases", self._step_testcases, state, result)
         if halted("testcases"):
             return result
-        self._step_review(state, result)
-        if not self._step_validate(state, result):
+        self._timed("qa_review", self._step_review, state, result)
+        if not self._timed("validate", self._step_validate, state, result):
             return result
-        self._step_export(state, result)
+        self._timed("export", self._step_export, state, result)
 
         result.case_count = len(state.cases)
+        self._metrics["case_count"] = len(state.cases)
         result.artifacts = self._collect_artifacts()
         result.success = True
         self._log(f"完成：{result.case_count} 条用例 → {self.config.output_dir}")

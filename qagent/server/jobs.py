@@ -72,6 +72,8 @@ class JobMeta:
     cancel_requested: bool = False
     current_step: str = ""
     awaiting_scope: bool = False
+    # 只读分享凭证（POST /api/jobs/{id}/share 生成，DELETE 撤销）
+    share_token: str | None = None
 
     def to_public(self) -> dict[str, Any]:
         data = asdict(self)
@@ -89,9 +91,10 @@ class JobStore:
         self._meta_cache: dict[str, JobMeta] = {}
         # job_id -> (最近日志 deque, logs.txt 行数)
         self._log_state: dict[str, tuple[deque, int]] = {}
-        # job_id -> (文件大小, mtime_ns, 解析后的对话行)：
-        # SSE 每秒读对话，未变化时命中缓存，避免逐客户端全量 IO
-        self._chat_cache: dict[str, tuple[int, int, list[dict]]] = {}
+        # job_id -> (文件大小, mtime_ns, 已消费字节游标, 解析后的对话行)：
+        # SSE 每秒读对话，未变化时命中缓存；变化时只解析新增字节（增量），
+        # 不再随会话增长整文件重解析
+        self._chat_cache: dict[str, tuple[int, int, int, list[dict]]] = {}
 
     def job_lock(self, job_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -336,6 +339,17 @@ class JobStore:
         )
         path = self.chat_path(job_id)
         with path.open("a", encoding="utf-8") as handle:
+            # 崩溃残留的半截行（无换行结尾）会让下一条消息粘在同一物理行上
+            # 而被解析器整行丢弃：追加前补换行，保证每条消息独占一行
+            try:
+                size = path.stat().st_size
+                if size:
+                    with path.open("rb") as probe:
+                        probe.seek(size - 1)
+                        if probe.read(1) != b"\n":
+                            handle.write("\n")
+            except OSError:
+                pass
             handle.write(line + "\n")
         self._chat_cache.pop(job_id, None)  # 写后失效，下次读取按新 stat 重建
 
@@ -346,16 +360,40 @@ class JobStore:
         stat = path.stat()
         cached = self._chat_cache.get(job_id)
         if cached and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
-            return cached[2][-limit:]
+            return cached[3][-limit:]
         rows: list[dict[str, str]] = []
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if cached and stat.st_size >= cached[2]:
+            # 增量：只解析上次消费游标之后的新增字节（按最后完整行截断），
+            # 游标不越过半截行，写一半的行等下次 mtime 变化再补
+            offset = cached[2]
+            rows = list(cached[3])
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                new_bytes = handle.read()
+            cut = new_bytes.rfind(b"\n")
+            if cut >= 0:
+                for line in new_bytes[:cut].split(b"\n"):
+                    if not line.strip():
+                        continue
+                    try:
+                        rows.append(json.loads(line.decode("utf-8", errors="replace")))
+                    except json.JSONDecodeError:
+                        continue  # 半截写入的坏行直接跳过，不让单行损坏拖垮整个会话
+                offset += cut + 1
+            self._chat_cache[job_id] = (stat.st_size, stat.st_mtime_ns, offset, rows)
+            return rows[-limit:]
+        # 首读或文件被截断/重写：全量解析
+        text = path.read_bytes()
+        cut = text.rfind(b"\n")
+        consumed = text[: cut + 1] if cut >= 0 else b""
+        for line in consumed.split(b"\n"):
             if not line.strip():
                 continue
             try:
-                rows.append(json.loads(line))
+                rows.append(json.loads(line.decode("utf-8", errors="replace")))
             except json.JSONDecodeError:
-                continue  # 半截写入的坏行直接跳过，不让单行损坏拖垮整个会话
-        self._chat_cache[job_id] = (stat.st_size, stat.st_mtime_ns, rows)
+                continue
+        self._chat_cache[job_id] = (stat.st_size, stat.st_mtime_ns, len(consumed), rows)
         return rows[-limit:]
 
     def bind_feishu(self, job_id: str, chat_id: str, user_id: str | None) -> None:

@@ -3,7 +3,12 @@ stages:
 
 test:
   stage: test
-  image: python:3.11
+  image: python:$PYTHON_VERSION
+  parallel:
+    matrix:
+      - PYTHON_VERSION: "3.9"
+      - PYTHON_VERSION: "3.11"
+      - PYTHON_VERSION: "3.12"
   script:
     - pip install -e ".[dev]"
     - pytest -q
