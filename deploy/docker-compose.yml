@@ -12,6 +12,7 @@ services:
       FEISHU_APP_ID: ${FEISHU_APP_ID:-}
       FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:-}
       FEISHU_VERIFICATION_TOKEN: ${FEISHU_VERIFICATION_TOKEN:-}
+      FEISHU_WS: ${FEISHU_WS:-}
     volumes:
       - qagent-jobs:/data/qagent/jobs
     restart: unless-stopped

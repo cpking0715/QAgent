@@ -140,7 +140,7 @@
 - **生成质量回归评测集**（✅ 已完成，见 §7）：MockLLM 批次合成 + 20 需求多批次集成测试 + 结构基线 JSON 对比；此后 prompt/批次/解析改动跑基线再合入。中期其余项顺延。
 - **多需求并发工程化**：输入文档集管理、按模块拆任务、批量运行面板。完成判据：一个 PRD 目录一键拆多任务并行跑，聚合页看进度。
 - **知识沉淀（rules 全量配置化）**：启发式关键词（`_PERF_HINTS`/卡证票据等）移入 rules.yaml、团队规则包导入导出。依赖：**parsing.py 拆分与 runner StepSpec 重构搭车进行**（不单独排期，避免配置化代码落错模块）。
-- **飞书会话模型**（新增）：群聊多任务（一个会话绑多个任务）或回复卡片带任务链接跳 Web，解决"群聊发第二份文档导致旧任务失联"。
+- **飞书会话模型**：~~内网长连接接入~~（✅ 已完成，2026-09-03：`FEISHU_WS=1` 出站 WebSocket 接收事件，复用既有事件处理链路，SDK 作为可选依赖 `qagent[feishu]`，见 §9）；群聊多任务（一个会话绑多个任务）或回复卡片带任务链接跳 Web，解决"群聊发第二份文档导致旧任务失联"。
 - **导出生态**：Jira/Xray/TestRail 插件。落地子项：`ExportContext` 扩展（带上方案/矩阵/映射配置）+ 注册制插件表；需要各系统真实实例做联调环境。
 - **可观测可视化**：基于近期落盘的运行指标做任务详情页图表；据此**决策** sliced 是否转正、CASE_BATCH_SIZE/MATRIX_REQ_BATCH 是否调整。
 - OPML/Freeplane 导图兜底（小项，顺带）。
@@ -207,3 +207,14 @@
 | 结构基线 | `tests/fixtures/quality-baseline.json` 固化上述指标；配置型（批次数/行数）相等、缺陷型（stub/GAP/WEAK/错误）不高于。基线漂移是显式动作：调整 CASE_BATCH_SIZE/MATRIX_REQ_BATCH/批次 prompt 时必须有意识更新并说明 | 同上 |
 
 边界声明：评测守的是**管线机制**（分批/合并/覆盖契约/finalize/校验/导出），非 LLM 语义质量——语义评分依赖真实运行数据积累（run-metrics.json），属远期目标。测试计划 prompt 同步新增"【本批场景】"显式批次标记（对真实模型也有益：批次范围零歧义）。
+
+## 9. 第五迭代记录（2026-09-03，飞书内网长连接接入）
+
+| 主题 | 内容 | 回归 |
+|---|---|---|
+| 长连接客户端 | `qagent/server/feishu_ws.py`：出站 WebSocket 通道（官方 SDK `lark-oapi` ws 客户端，自动重连），事件转交与 HTTP 回调相同的 `handle_feishu_event`——建任务/对话修订/去重/文件过滤全链路复用 | `tests/test_feishu_ws.py`（7 例） |
+| 鉴权语义 | ws 通道由 App 凭证认证、事件体不带明文 token：`handle_feishu_event` 增加 `verify_token` 参数，桥接层传 False（HTTP 回调保持 True 不变） | 同上 |
+| 心跳保护 | 事件处理队列化（2 工作线程）：文本修订的分钟级 LLM 调用不阻塞 ws 收发线程 | 同上 |
+| 降级与接线 | SDK 为可选依赖（`qagent[feishu]`，Docker 镜像已含）；缺失/未配凭证时记日志并跳过启动，Web 服务不受影响；`FEISHU_WS=1` 开关 + compose 透传 | 同上 |
+
+内网判定依据：部署机 `curl -sI https://open.feishu.cn` 有响应（出站通）即可用长连接模式，无需公网域名/证书/穿透。使用指引见 `deploy/README.md`。

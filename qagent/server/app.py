@@ -567,6 +567,12 @@ def serve(
     httpd = ThreadingHTTPServer((host, port), create_handler(app))
     url = f"http://{host}:{port}/"
     print(f"[QAgent] 服务已启动 {url}  任务目录 {job_store.root}", flush=True)
+    if os.environ.get("FEISHU_WS", "").strip() == "1":
+        # 飞书长连接（内网无公网部署）：出站 WebSocket 接收事件，
+        # 失败只记日志不阻断 Web 服务
+        from qagent.server.feishu_ws import start_ws_client
+
+        start_ws_client(app)
     if open_browser and host in {"127.0.0.1", "localhost"}:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 

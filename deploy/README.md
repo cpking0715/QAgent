@@ -18,6 +18,25 @@ docker compose up -d --build
 飞书事件订阅地址：`https://你的域名/api/feishu/event`  
 需配置 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_VERIFICATION_TOKEN`。
 
+## 飞书内网接入（长连接，无需公网域名）
+
+服务器无法暴露公网时，用飞书**长连接模式**：由本服务主动向飞书云建立
+出站 WebSocket 通道接收事件（无需域名/证书/公网 IP，只需出站可达
+`open.feishu.cn`，`curl -sI https://open.feishu.cn` 有响应即通）。
+
+```bash
+pip install "qagent[feishu]"          # 安装可选依赖 lark-oapi（Docker 镜像已含）
+export FEISHU_APP_ID=cli_xxx
+export FEISHU_APP_SECRET=xxx
+export FEISHU_WS=1                    # 启动时拉起长连接守护线程（自动重连）
+export QAGENT_TOKEN=内网口令
+qagent serve --host 0.0.0.0 --port 8765 --no-browser
+```
+
+开放平台侧：应用「事件与回调」→ 订阅方式选**「使用长连接接收事件」**，
+并订阅 `im.message.receive_v1` 事件；无需填写回调地址。机器人拉进群后
+发文档即建任务，后续文本消息走该任务对话修订。
+
 ## Nginx
 
 将 [`nginx.conf`](nginx.conf) 放到站点配置，反代到本机 `8765`。

@@ -126,13 +126,21 @@ def handle_feishu_event(
     service: QAgentService,
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
+    verify_token: bool = True,
 ) -> dict[str, Any]:
+    """处理飞书事件。
+
+    verify_token：HTTP 回调模式保持 True（校验 Verification Token）；
+    长连接模式传 False——通道由 SDK 凭 App 凭证建立，事件体不带明文
+    token，且 feishu_ws 桥接层是唯一调用方，不暴露为 HTTP 端点。
+    """
     expected = os.environ.get("FEISHU_VERIFICATION_TOKEN", "").strip()
-    token = str(payload.get("token") or payload.get("header", {}).get("token") or "")
-    # 配置了校验 token 时，缺失或不匹配都拒绝（常量时间比较）。
-    # 旧写法 `if expected and token and token != expected` 允许不带 token 直接通过。
-    if expected and not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-        return {"error": "verification token mismatch"}
+    if verify_token:
+        token = str(payload.get("token") or payload.get("header", {}).get("token") or "")
+        # 配置了校验 token 时，缺失或不匹配都拒绝（常量时间比较）。
+        # 旧写法 `if expected and token and token != expected` 允许不带 token 直接通过。
+        if expected and not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            return {"error": "verification token mismatch"}
 
     if payload.get("type") == "url_verification" or payload.get("challenge"):
         return {"challenge": payload.get("challenge", "")}

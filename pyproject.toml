@@ -17,6 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
+# 飞书长连接（内网无公网部署，FEISHU_WS=1 时需要）
+feishu = ["lark-oapi>=1.4"]
 
 [project.scripts]
 qagent = "qagent.cli:main"

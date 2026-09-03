@@ -497,7 +497,7 @@ export FEISHU_VERIFICATION_TOKEN=xxx
 qagent serve --host 0.0.0.0 --port 8765 --no-browser
 ```
 
-无公网域名时请用方式 A（Web），不要走事件订阅。说明见 [`deploy/README.md`](deploy/README.md)。
+无公网域名时请用方式 A（Web），不要走事件订阅。**内网服务器可出站访问公网时，也可以用飞书长连接模式**（无需域名/证书/公网 IP）：`pip install "qagent[feishu]"` 后设 `FEISHU_WS=1`，开放平台订阅方式选「使用长连接接收事件」。说明见 [`deploy/README.md`](deploy/README.md)。
 
 ---
 
