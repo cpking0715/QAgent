@@ -547,5 +547,4 @@ qagent/
 
 ## 二期规划
 
-- Playwright 自动化、Allure 报告
-- Jira / Xray / TestRail 导出插件（见 `qagent.exporters`）
+迭代路线以 [`docs/product-review-2026-09.md`](docs/product-review-2026-09.md) §4 的路线图为准（近期：任务分页/搜索、运行指标落盘、安全审计、CI 矩阵；中期：生成质量评测集、多需求并发、飞书群聊多任务、Jira/Xray 导出、sliced 转正决策；远期：产物版本历史与 diff 式修订、用例质量评分、Playwright/Allure 衔接）。
