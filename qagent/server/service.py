@@ -10,6 +10,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Callable
 
 from qagent.agent.llm import LLMCancelled, LLMClient, OpenAILLM
 from qagent.agent.runner import STOP_POINTS, JobCancelled, QAgentRunner
-from qagent.config import resolve_config
+from qagent.config import INTERMEDIATE_ARTIFACTS, INTERMEDIATE_DIR_NAME, resolve_config
 from qagent.deliverables import list_deliverables
 from qagent.ingest import ingest, read_document
 from qagent.server.chat import (
@@ -28,7 +29,7 @@ from qagent.server.chat import (
     review_label,
     run_chat,
 )
-from qagent.server.jobs import ARTIFACT_NAMES, JobStore
+from qagent.server.jobs import ARTIFACT_NAMES, JobStore, locate_artifact
 from qagent.server.openwith import list_apps_for_extension
 from qagent.server.scope import SCOPE_DRAFT, inputs_include_test_requirements
 from qagent.server.tools import job_config
@@ -81,6 +82,11 @@ def _public_job(store: JobStore, job_id: str) -> dict:
     data["can_resume_cases"] = store.can_resume_from_matrix(job_id)
     data["deliverables"] = list_deliverables(data.get("artifacts") or {})
     data["stage"] = _next_stage(store, job_id)
+    data["stream_log"] = (
+        "stream-log.md"
+        if (store.output_dir(job_id) / "stream-log.md").is_file()
+        else None
+    )
     return data
 
 
@@ -89,7 +95,7 @@ def _next_stage(store: JobStore, job_id: str) -> dict | None:
     out = store.output_dir(job_id)
 
     def has(name: str) -> bool:
-        return (out / name).is_file()
+        return locate_artifact(out, name).is_file()
 
     if not has("test-requirements.md"):
         return None
@@ -115,8 +121,9 @@ def _next_stage(store: JobStore, job_id: str) -> dict | None:
     }
 
 
-# live 尾流上限：只保留最近片段，控制 SSE 快照体积
-_LIVE_TAIL_CHARS = 400
+# 实时过程不截断：完整累积思考与输出文本（单字段 2MB 软上限防病态膨胀），
+# 步骤切换时归档进 history，任务结束后落盘 stream-log.md 供随时回看
+_LIVE_FIELD_CAP = 2_000_000
 
 
 class QAgentService:
@@ -160,33 +167,42 @@ class QAgentService:
             return dict(live) if live else None
 
     def _make_live_cb(self, job_id: str, holder: dict, field: str) -> "Callable[[str], None]":
-        """构造 LLM delta 回调：累积到指定字段并只留尾部；step 取自共享 holder。"""
+        """LLM delta 回调：完整累积到指定字段（软上限截尾防膨胀）。"""
         def _cb(text: str) -> None:
             if not text:
                 return
             with self._live_lock:
-                live = self._live.setdefault(
-                    job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
-                )
+                live = self._live.setdefault(job_id, self._new_live())
                 live["step"] = holder.get("step") or live.get("step", "")
-                live[field] = ((live.get(field) or "") + text)[- _LIVE_TAIL_CHARS:]
+                if not live.get("since"):
+                    live["since"] = time.time()
+                live[field] = ((live.get(field) or "") + text)[-_LIVE_FIELD_CAP:]
         return _cb
 
+    @staticmethod
+    def _new_live() -> dict:
+        return {"step": "", "batch": "", "tail": "", "thinking": "", "history": [], "since": 0.0}
+
     def _live_step(self, job_id: str, value: str) -> None:
-        """步骤切换：更新 live 标题并清空上一阶段尾流。"""
+        """步骤切换：上一阶段归档进 history（全过程可回看），开启新阶段计时。"""
         with self._live_lock:
-            live = self._live.setdefault(
-                job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
-            )
+            live = self._live.setdefault(job_id, self._new_live())
+            prev_tail, prev_think = live.get("tail") or "", live.get("thinking") or ""
+            if prev_tail or prev_think:
+                live.setdefault("history", []).append({
+                    "step": live.get("step") or value,
+                    "tail": prev_tail,
+                    "thinking": prev_think,
+                })
             live["step"] = value
             live["tail"] = ""
             live["thinking"] = ""
+            live["since"] = time.time()
+            live["batch"] = ""
 
     def _live_batch(self, job_id: str, text: str) -> None:
         with self._live_lock:
-            live = self._live.setdefault(
-                job_id, {"step": "", "batch": "", "tail": "", "thinking": ""},
-            )
+            live = self._live.setdefault(job_id, self._new_live())
             live["batch"] = text
 
     def _public(self, job_id: str) -> dict:
@@ -204,17 +220,24 @@ class QAgentService:
             self.store.save_upload(meta.id, name, data)
             canonical = _SEED_ALIASES.get(Path(name).name.lower())
             if canonical and canonical not in seeded:
-                (out / canonical).write_bytes(data)
+                # 中间产物种子落 .qagent/，交付物落顶层
+                dest = (
+                    out / INTERMEDIATE_DIR_NAME / canonical
+                    if canonical in INTERMEDIATE_ARTIFACTS
+                    else out / canonical
+                )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
                 seeded.append(canonical)
         if seeded:
-            if "test-requirements.md" in seeded:
-                # 已写好的测试需求直接出导图，交付物列表立即可见
+            if "test-plan.md" in seeded:
+                # 已写好的测试方案直接出方案导图，交付物列表立即可见
                 try:
-                    from qagent.exporters.mindmap import write_requirements_xmind
+                    from qagent.exporters.mindmap import write_plan_xmind
 
-                    write_requirements_xmind(out / "test-requirements.md", out / "test-requirements.xmind")
+                    write_plan_xmind(out / "test-plan.md", out / "test-plan.xmind")
                 except (OSError, ValueError) as exc:
-                    logger.warning("种子需求导图生成失败 job=%s: %s", meta.id, exc)
+                    logger.warning("种子方案导图生成失败 job=%s: %s", meta.id, exc)
             self.store.refresh_artifacts(meta.id)
             labels = "、".join(_SEED_LABELS.get(c, c) for c in seeded)
             self.store.append_chat(meta.id, "assistant", SEED_NOTE.format(labels=labels))
@@ -369,9 +392,39 @@ class QAgentService:
                     logger.exception("任务 %s 终态写入失败", job_id)
                 logger.exception("任务 %s 流水线失败", job_id)
             finally:
+                self._write_stream_log(job_id, holder.get("live"))
                 self._live_clear(job_id)
                 self._ensure_terminal(job_id)
                 self._write_run_metrics(job_id, from_step, stop_after, holder.get("metrics"))
+
+    def _write_stream_log(self, job_id: str, live: dict | None) -> None:
+        """全过程落盘 stream-log.md（思考+输出全文），产物抽屉可回看。"""
+        if not live:
+            return
+        history = live.get("history") or []
+        tail, thinking = live.get("tail") or "", live.get("thinking") or ""
+        if not history and not tail and not thinking:
+            return
+
+        def section(step: str, think: str, content: str) -> str:
+            parts = [f"## {step or '生成过程'}\n"]
+            if think:
+                parts.append(f"### 思考\n\n{think}\n")
+            if content:
+                parts.append(f"### 输出\n\n{content}\n")
+            return "\n".join(parts)
+
+        body = "\n".join(
+            [section(h.get("step", ""), h.get("thinking", ""), h.get("tail", "")) for h in history]
+            + [section(live.get("step", ""), thinking, tail)]
+        )
+        text = "# 生成过程记录\n\n> 本次运行的完整思考与输出流，由系统自动记录。\n\n" + body
+        try:
+            path = self.store.output_dir(job_id) / "stream-log.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        except OSError:
+            logger.warning("任务 %s 生成过程记录写入失败", job_id)
 
     def _write_run_metrics(
         self, job_id: str, from_step: str, stop_after: str | None,
@@ -483,6 +536,7 @@ class QAgentService:
             # 失败/取消路径也持有指标快照（run() 的 finally 已落 _last_metrics）
             if holder is not None:
                 holder["metrics"] = getattr(runner, "_last_metrics", None) or {}
+                holder["live"] = self._live_snapshot(job_id)
         if self.store.load(job_id).cancel_requested:
             raise JobCancelled("用户终止")
         self.store.update(job_id, lambda m: setattr(m, "case_count", result.case_count))
@@ -602,19 +656,20 @@ class QAgentService:
         if target == "input":
             content = self.input_file_text(job_id, safe)
             produced = sorted(
-                p.name for p in out.iterdir() if p.is_file() and not p.name.startswith(".")
+                p.name for p in out.iterdir()
+                if p.is_file() and not p.name.startswith(".")
             )
             context = [("产物清单", "当前已生成产物", "\n".join(produced) or "暂无")]
             return content, context
         if not safe.endswith(".md"):
             raise ValueError("仅支持审阅 Markdown 产物")
-        path = out / safe
+        path = locate_artifact(out, safe)
         if not path.is_file():
             raise FileNotFoundError(safe)
         content = path.read_text(encoding="utf-8")
         context = []
         for ref in review_context_names(safe):
-            ref_path = out / ref
+            ref_path = locate_artifact(out, ref)
             if ref_path.is_file():
                 context.append((
                     "参考产物", review_label("artifact", ref),
@@ -814,7 +869,7 @@ class QAgentService:
 
     def artifact_path(self, job_id: str, name: str) -> Path:
         safe = Path(name).name
-        path = (self.store.output_dir(job_id) / safe).resolve()
+        path = locate_artifact(self.store.output_dir(job_id), safe).resolve()
         out = self.store.output_dir(job_id).resolve()
         if out not in path.parents and path != out:
             raise ValueError("非法产物路径")
@@ -828,27 +883,28 @@ class QAgentService:
         if meta.status in {"running", "revising"}:
             raise RuntimeError("任务执行中，暂不能编辑产物；请先终止或等待完成")
         safe = Path(name).name
-        # 产物全部是计划内的 Markdown 白名单（test-requirements 亦在其中）
+        # 产物全部是计划内的 Markdown 白名单（中间产物亦在其中，供分阶段确认）
         allowed = {filename for filename in ARTIFACT_NAMES if filename.endswith(".md")}
         if safe not in allowed:
             raise ValueError(f"仅支持编辑 Markdown 产物: {sorted(allowed)}")
         text = (content or "").strip()
         if not text:
             raise ValueError("内容不能为空")
-        path = self.store.output_dir(job_id) / safe
+        path = locate_artifact(self.store.output_dir(job_id), safe)
         if not path.is_file():
             raise FileNotFoundError(safe)
         # 原子写：写一半崩溃/断电不会留下半截产物
         tmp = path.with_name(path.name + ".tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, path)
-        if safe == "test-requirements.md":
-            # 需求导图随正文更新
+        if safe == "test-plan.md":
+            # 方案导图随正文更新
             try:
-                from qagent.exporters.mindmap import write_requirements_xmind
+                from qagent.exporters.mindmap import write_plan_xmind
 
-                write_requirements_xmind(path, self.store.output_dir(job_id) / "test-requirements.xmind")
+                write_plan_xmind(path, self.store.output_dir(job_id) / "test-plan.xmind")
             except (OSError, ValueError) as exc:
-                logger.warning("需求导图更新失败 job=%s: %s", job_id, exc)
+                logger.warning("方案导图更新失败 job=%s: %s", job_id, exc)
         self.store.refresh_artifacts(job_id)
         return self.get_job(job_id)
