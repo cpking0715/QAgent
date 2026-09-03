@@ -1,0 +1,15 @@
+{
+  "description": "生成质量结构基线（MockLLM 批次合成驱动 20 需求多批次全流程）。守管线机制而非 LLM 语义质量；结构性指标因批次大小/prompt 调整而变化时，需有意识地更新本文件并在提交说明中给出理由。",
+  "updated_at": "2026-09-03",
+  "plan_r_items": 20,
+  "matrix_rows": 20,
+  "case_count": 20,
+  "matrix_batches": 2,
+  "case_batches": 2,
+  "matrix_batches_failed": 0,
+  "case_batches_failed": 0,
+  "stub_cases": 0,
+  "review_gaps": 0,
+  "review_weak": 0,
+  "validation_errors": 0
+}

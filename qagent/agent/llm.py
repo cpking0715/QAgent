@@ -13,6 +13,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -231,7 +232,17 @@ def _is_retryable(message: str) -> bool:
 
 
 class MockLLM:
-    """测试用 Mock：按 prompt 关键词返回 fixture 内容。"""
+    """测试用 Mock：按 prompt 关键词返回 fixture 内容。
+
+    批次合成（评测集用）：responses 里放 "__matrix_batch__" / "__cases_batch__"
+    哨兵键后，Mock 会从 prompt 中的批次标记提取本批需求/场景，按批合成
+    合法矩阵行与用例 YAML——使任意规模的"多批次真实形状"集成测试成为可能，
+    而不再受限于单批 fixture。未放哨兵键时行为与历史完全一致。
+    """
+
+    _MATRIX_BATCH_RE = re.compile(r"本批只覆盖这些需求（每个至少 1 行）：([^\n]+)")
+    _SC_BATCH_RE = re.compile(r"【本批场景】([^\n]+)")
+    _SLICE_ROW_RE = re.compile(r"^\|\s*(SC-\d{3,})\s*\|\s*(\S+)\s*\|", re.MULTILINE)
 
     def __init__(self, responses: dict[str, str] | None = None) -> None:
         self._responses = responses or {}
@@ -256,6 +267,19 @@ class MockLLM:
         return text
 
     def _resolve(self, system: str, user: str) -> str:
+        # 批次合成优先：哨兵键存在且 prompt 带批次标记时按批生成
+        if "__matrix_batch__" in self._responses:
+            match = self._MATRIX_BATCH_RE.search(user)
+            if match:
+                rids = [part.strip() for part in match.group(1).split(",") if part.strip()]
+                return self._synthesize_matrix_batch(rids)
+        if "__cases_batch__" in self._responses:
+            match = self._SC_BATCH_RE.search(user)
+            if match:
+                scs = [part.strip() for part in match.group(1).split("、") if part.strip()]
+                sc_to_rid = dict(self._SLICE_ROW_RE.findall(user))
+                return self._synthesize_cases_batch(scs, sc_to_rid)
+
         if "矩阵结构无效" in user:
             return self._responses.get("__fix_matrix__", self._responses.get("coverage-matrix", ""))
         if "修正" in user or "校验失败" in user:
@@ -281,3 +305,46 @@ class MockLLM:
             if keyword in user or keyword in system:
                 return content
         raise KeyError(f"MockLLM 无匹配响应，user 前 80 字: {user[:80]!r}")
+
+    @staticmethod
+    def _synthesize_matrix_batch(rids: list[str]) -> str:
+        """每个需求一行合法矩阵行；SC 编号由 finalize 全局重编号，无需跨批唯一。"""
+        from qagent.parsing import CoverageRow, render_coverage_matrix_md
+
+        rows = [
+            CoverageRow(
+                scenario_id=f"SC-B{index:03d}",
+                requirement_id=rid,
+                scenario=f"{rid} 主流程场景",
+                category="Happy",
+                priority="P1",
+                oracle="结果符合需求描述",
+            )
+            for index, rid in enumerate(rids, 1)
+        ]
+        return render_coverage_matrix_md(rows)
+
+    @staticmethod
+    def _synthesize_cases_batch(scs: list[str], sc_to_rid: dict[str, str]) -> str:
+        """切片内每个场景一条结构合法用例（与 rekey 后的 id 规则一致）。"""
+        blocks: list[str] = []
+        for sc in scs:
+            digits = sc.split("-", 1)[1]
+            rid = sc_to_rid.get(sc, "")
+            ref = f"requirement_ref: {rid}\n" if rid else ""
+            blocks.append(
+                "```yaml\n"
+                f"id: TC-SC-{digits}\n"
+                f'title: "{sc} 场景用例"\n'
+                "priority: P1\n"
+                "type: 功能\n"
+                "preconditions: []\n"
+                "steps:\n"
+                f'  - "执行场景 {sc} 的主流程"\n'
+                '  - "校验结果符合预期"\n'
+                'expected: "结果符合需求描述"\n'
+                "design_method: 场景法\n"
+                + ref +
+                "```\n"
+            )
+        return "# testcases\n\n" + "\n".join(blocks)

@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from qagent.config import QAgentConfig
-from qagent.parsing import filter_requirements_block
+from qagent.parsing import SC_ID_RE, filter_requirements_block
 from qagent.rules import load_rules
 from qagent.schema import TestcaseSchema, load_schema
 
@@ -406,13 +406,19 @@ def build_testcases_prompt(
     treq_sliced, plan_sliced, risk_sliced = _batch_context(
         config, test_requirements_text, test_plan_text, risk_text, requirement_ids,
     )
+    # 显式批次场景标记：模型与 MockLLM/评测集都能确定本批覆盖范围
+    sc_ids = SC_ID_RE.findall(coverage_matrix_text or "")
+    batch_sc_hint = (
+        "\n【本批场景】" + "、".join(sc_ids) + "\n"
+        if sc_ids else ""
+    )
 
     user = f"""请生成 testcases.md（本批）。
 
 【覆盖依据优先级】本批矩阵切片 > test-requirements.md 清单 > test-plan R 条目 > risk.md。
 本批以矩阵切片为准：切片内每个场景恰好 1 条用例，把切片场景写深写透；
 测试需求/方案中切片外的要点由其它批次负责，本批禁止补写切片外用例。
-
+{batch_sc_hint}
 {_quality_guide(config)}
 
 --- test-requirements.md ---
