@@ -238,14 +238,7 @@
     .bubble.chat-md p:last-child { margin-bottom: 0; }
     .bubble.chat-md ul { margin: 2px 0 4px; padding-left: 18px; }
     .bubble.chat-md li { margin: 1px 0; }
-    .bubble.chat-md table {
-      border-collapse: collapse; margin: 6px 0; display: block;
-      overflow-x: auto; max-width: 100%; white-space: nowrap;
-    }
-    .bubble.chat-md th, .bubble.chat-md td {
-      border: 1px solid var(--line-strong); padding: 3px 8px; font-size: 12px; text-align: left;
-    }
-    .bubble.chat-md th { background: var(--hover); font-weight: 600; }
+    .bubble.chat-md .tbl { margin: 6px 0; }
     .files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .file-card, .art-card {
       display: flex; align-items: center; gap: 8px;
@@ -574,15 +567,32 @@
     .md-body h4, .md-body h5, .md-body h6 { font-size: 13px; }
     .md-body h1:first-child, .md-body h2:first-child, .md-body > :first-child { margin-top: 0; }
     .md-body p { margin: 8px 0; }
-    .md-body table {
-      border-collapse: collapse; margin: 10px 0; display: block;
-      overflow-x: auto; max-width: 100%; white-space: nowrap;
+    /* 数据表：去竖线网格，行分隔 + 斑马纹 + 悬停行，表头小字距；
+       ID 药丸（.tid）让 SC/TC/RK/R 编号一眼可辨，圆角容器内横滚 */
+    .tbl {
+      border: 1px solid var(--line); border-radius: var(--r-m);
+      overflow-x: auto; margin: 10px 0; background: var(--surface);
     }
-    .md-body th, .md-body td {
-      border: 1px solid var(--line); padding: 5px 10px; font-size: 12.5px; text-align: left;
-      font-variant-numeric: tabular-nums;
+    .tbl table { border-collapse: separate; border-spacing: 0; width: 100%; font-variant-numeric: tabular-nums; }
+    .tbl th, .tbl td {
+      padding: 7px 12px; font-size: 12.5px; text-align: left;
+      border-bottom: 1px solid var(--line); white-space: nowrap;
     }
-    .md-body th { background: var(--hover); font-weight: 600; }
+    .tbl th {
+      background: var(--sunk); color: var(--muted);
+      font-size: 11.5px; font-weight: 600; letter-spacing: .05em;
+      border-bottom: 1px solid var(--line-strong);
+    }
+    .tbl tbody tr:nth-child(2n) td { background: rgba(255, 255, 255, .015); }
+    .tbl tbody tr:hover td { background: var(--hover); }
+    .tbl tbody tr:last-child td { border-bottom: none; }
+    .tbl td:first-child { font-weight: 500; }
+    /* 特异性须高于后文的 .md-body code / .bubble code，否则药丸底色被通用 code 覆盖 */
+    .tbl code.tid, .md-body code.tid, .bubble.chat-md code.tid {
+      font-family: var(--mono); font-size: 11.5px; line-height: 1;
+      background: var(--accent-soft); color: var(--accent-deep);
+      border-radius: 4px; padding: 2px 6px;
+    }
     /* 代码块：终端同款深色面板 */
     .md-body pre {
       background: var(--term-bg); border: 1px solid var(--term-line);
@@ -906,6 +916,9 @@ function inlineMd(s) {
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, txt, url) =>
       SAFE_URL.test(url) ? `<a href="${url}" target="_blank" rel="noopener">${txt}</a>` : txt);
 }
+// 表格单元格：编号类 token（SC/TC/RK/R + 数字）包成等宽药丸，一眼可辨
+const TID_RE = /\b(SC-\d{3,}|TC-[A-Z0-9]{2,8}-\d{3,}|RK\d{1,4}|R\d{1,3})\b/g;
+const tcell = s => inlineMd(s).replace(TID_RE, '<code class="tid">$1</code>');
 function mdToHtml(src) {
   const lines = esc(src).split("\n");
   const out = [];
@@ -936,9 +949,9 @@ function mdToHtml(src) {
       const rows = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) { rows.push(cells(lines[i].trim())); i++; }
       i--;
-      let tbl = "<table><thead><tr>" + head.map(c => "<th>" + inlineMd(c) + "</th>").join("") + "</tr></thead><tbody>";
-      for (const r of rows) tbl += "<tr>" + r.map(c => "<td>" + inlineMd(c) + "</td>").join("") + "</tr>";
-      out.push(tbl + "</tbody></table>");
+      let tbl = '<div class="tbl"><table><thead><tr>' + head.map(c => "<th>" + tcell(c) + "</th>").join("") + "</tr></thead><tbody>";
+      for (const r of rows) tbl += "<tr>" + r.map(c => "<td>" + tcell(c) + "</td>").join("") + "</tr>";
+      out.push(tbl + "</tbody></table></div>");
       continue;
     }
     const li = /^[-*+]\s+(.*)$/.exec(t);
@@ -1299,9 +1312,9 @@ function chatToHtml(text) {
     if (!tableBuf.length) return;
     const rows = tableBuf.map(r => r.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(c => c.trim()));
     const head = rows[0];
-    let tbl = "<table><thead><tr>" + head.map(c => "<th>" + inlineMd(c) + "</th>").join("") + "</tr></thead><tbody>";
-    for (const r of rows.slice(2)) tbl += "<tr>" + r.map(c => "<td>" + inlineMd(c) + "</td>").join("") + "</tr>";
-    out.push(tbl + "</tbody></table>");
+    let tbl = '<div class="tbl"><table><thead><tr>' + head.map(c => "<th>" + tcell(c) + "</th>").join("") + "</tr></thead><tbody>";
+    for (const r of rows.slice(2)) tbl += "<tr>" + r.map(c => "<td>" + tcell(c) + "</td>").join("") + "</tr>";
+    out.push(tbl + "</tbody></table></div>");
     tableBuf = [];
   };
   for (const raw of lines) {
