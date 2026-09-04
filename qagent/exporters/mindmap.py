@@ -51,9 +51,20 @@ def _is_sep_row(cells: list[str]) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "") or "-") for c in cells)
 
 
-def _table_nodes(body: str) -> list[dict]:
-    header = None
-    nodes: list[dict] = []
+_EMPTY_CELLS = {"", "-", "无", "/", "—"}
+_GROUP_HEADERS = ("模块", "分类", "关联功能", "类型")
+_ID_COL_MARKS = ("编号", "ID", "预备")
+_DESC_HEADERS = ("测试要点", "场景摘要", "边界/异常点", "边界/异常", "描述摘要", "功能点", "要点", "指标/要求", "说明")
+_SPLIT_CHILD_HEADERS = ("必测场景", "测试数据示例")
+
+
+def _is_empty(value: str) -> bool:
+    return not value or value.strip() in _EMPTY_CELLS
+
+
+def _table_rows(body: str) -> tuple[list[str], list[list[str]]]:
+    header: list[str] | None = None
+    rows: list[list[str]] = []
     for line in body.splitlines():
         if not line.strip().startswith("|"):
             continue
@@ -63,22 +74,144 @@ def _table_nodes(body: str) -> list[dict]:
         if header is None:
             header = cells
             continue
-        label = cells[0] if cells else ""
-        extra = [c for c in cells[1:] if c and c not in {"-", "无", "/"}]
-        text = f"{label} {' · '.join(extra[:3])}".strip() if extra else label
-        if text and text != "无":
-            nodes.append({"text": text[:80], "children": []})
-    return nodes
+        if any(cells):
+            rows.append(cells)
+    return (header or []), rows
+
+
+def _id_cols(header: list[str], rows: list[list[str]]) -> set[int]:
+    out: set[int] = set()
+    for i, h in enumerate(header):
+        # 优先级（P0/P1）形似编号，但语义是子节点信息，永不当作编号列
+        if any(k in h for k in ("优先", "级别", "等级")):
+            continue
+        if any(m.lower() in h.lower() for m in _ID_COL_MARKS):
+            out.add(i)
+            continue
+        vals = [v for v in (r[i] if i < len(r) else "" for r in rows) if not _is_empty(v)]
+        if vals and all(re.fullmatch(r"[A-Za-z]{1,4}-?\d+", v) for v in vals):
+            out.add(i)
+    return out
+
+
+def _group_col(header: list[str], rows: list[list[str]], id_cols: set[int]) -> int | None:
+    for i, h in enumerate(header):
+        if i in id_cols:
+            continue
+        if any(g in h for g in _GROUP_HEADERS):
+            if any(not _is_empty(v) for v in (r[i] if i < len(r) else "" for r in rows)):
+                return i
+    return None
+
+
+def _desc_col(
+    header: list[str], rows: list[list[str]], id_cols: set[int], group_col: int | None,
+) -> int | None:
+    candidates = [
+        i for i, h in enumerate(header)
+        if i not in id_cols and i != group_col
+        and any(not _is_empty(v) for v in (r[i] if i < len(r) else "" for r in rows))
+    ]
+    for i in candidates:
+        if any(d in header[i] for d in _DESC_HEADERS):
+            return i
+    # 跳过 ✓/- 覆盖矩阵列（全列都是勾选记号，不适合当条目描述）
+    candidates = [
+        i for i in candidates
+        if any(v not in {"✓", "✔", "-"} for v in (r[i] if i < len(r) else "" for r in rows))
+    ]
+    return candidates[0] if candidates else None
+
+
+def _table_nodes(body: str) -> list[dict]:
+    """表格 → 分类分组的层级节点（导图从"节→行"两层变为最多四层）。
+
+    - 分类列（模块/分类/关联功能/类型）作为中间层；每行唯一时降级为条目前缀
+    - 编号列（F1/A1/B1/PRE-1…）并入条目文本
+    - 其余非空列降为条目的子节点；「必测场景/测试数据示例」等含 / 的
+      取值再拆成多个兄弟子节点
+    - ✓/- 覆盖矩阵归并为单个「覆盖：功能、接口…」子节点
+    """
+    header, rows = _table_rows(body)
+    if not header or not rows:
+        return []
+    id_cols = _id_cols(header, rows)
+    group_col = _group_col(header, rows, id_cols)
+    desc_col = _desc_col(header, rows, id_cols, group_col)
+
+    def row_node(cells: list[str], prefix: str = "") -> dict:
+        cid = next(
+            (cells[i] for i in sorted(id_cols) if i < len(cells) and not _is_empty(cells[i])),
+            "",
+        )
+        desc = ""
+        if desc_col is not None and desc_col < len(cells) and not _is_empty(cells[desc_col]):
+            desc = cells[desc_col]
+        text = " ".join(part for part in (prefix, cid, desc) if part)
+        children: list[dict] = []
+        covered: list[str] = []
+        for i, h in enumerate(header):
+            if i in id_cols or i == desc_col or i == group_col or i >= len(cells):
+                continue
+            v = cells[i]
+            if _is_empty(v):
+                continue
+            if v in {"✓", "✔", "Y", "y"}:
+                covered.append(h)
+                continue
+            if any(s in h for s in _SPLIT_CHILD_HEADERS) and "/" in v:
+                children.extend(
+                    {"text": f"{h}·{part.strip()}"[:80], "children": []}
+                    for part in v.split("/")
+                    if part.strip() and not _is_empty(part.strip())
+                )
+            else:
+                children.append({"text": f"{h}：{v}"[:80], "children": []})
+        if covered:
+            children.insert(0, {"text": "覆盖：" + "、".join(covered), "children": []})
+        if not text:
+            text = " / ".join(v for v in cells if not _is_empty(v))
+        return {"text": text[:80], "children": children}
+
+    if group_col is None:
+        return [row_node(r) for r in rows]
+    groups: dict[str, list[list[str]]] = {}
+    for r in rows:
+        key = r[group_col] if group_col < len(r) and not _is_empty(r[group_col]) else "其它"
+        groups.setdefault(key, []).append(r)
+    if len(groups) == len(rows):
+        # 分类列每行唯一（如非功能清单的"类型"列）：作条目前缀，不加中间层
+        return [row_node(r, prefix=key) for key, rs in groups.items() for r in rs]
+    return [
+        {"text": f"{key}（{len(nodes)}）", "children": nodes}
+        for key, nodes in (
+            (key, [row_node(r) for r in rs]) for key, rs in groups.items()
+        )
+    ]
 
 
 def _bullet_nodes(body: str) -> list[dict]:
+    """嵌套列表 → 同构层级（缩进即深度，支持多子节点）。"""
     nodes: list[dict] = []
+    stack: list[tuple[int, dict]] = []
     for line in body.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("- ", "* ")):
-            text = re.sub(r"\*+", "", stripped[2:]).strip()
-            if text and text != "无":
-                nodes.append({"text": text[:80], "children": []})
+        m = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+        if not m:
+            continue
+        text = re.sub(r"\*+", "", m.group(2)).strip()
+        # 入口/出口准则的 checkbox 无导图价值
+        text = re.sub(r"^\[[ xX]\]\s*", "", text)
+        if not text or text == "无":
+            continue
+        indent = len(m.group(1).replace("\t", "  "))
+        node = {"text": text[:80], "children": []}
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if stack:
+            stack[-1][1]["children"].append(node)
+        else:
+            nodes.append(node)
+        stack.append((indent, node))
     return nodes
 
 
@@ -141,6 +274,70 @@ def write_requirements_xmind(req_path: Path, xmind_path: Path) -> Path:
     """根据 test-requirements.md 写出与 Draw.io 同构的 XMind(.xmind)。"""
     text = req_path.read_text(encoding="utf-8")
     tree = _build_requirements_tree(text)
+    xmind_path.parent.mkdir(parents=True, exist_ok=True)
+    xmind_path.write_bytes(_render_xmind(tree))
+    return xmind_path
+
+
+_PLAN_SKIP_SECTIONS = ("需求来源",)
+_PLAN_REQ_BLOCK_RE = re.compile(r"```requirements\s*\n(.*?)\n```", re.DOTALL)
+
+
+def _plan_requirement_items(text: str) -> list[tuple[str, str]]:
+    """提取 ```requirements 块中的 RID: 描述 条目（导图叶子）。"""
+    match = _PLAN_REQ_BLOCK_RE.search(text)
+    if not match:
+        return []
+    items: list[tuple[str, str]] = []
+    for line in match.group(1).splitlines():
+        if ":" not in line or line.strip().startswith("#"):
+            continue
+        rid, desc = line.split(":", 1)
+        rid, desc = rid.strip(), desc.strip()
+        if rid:
+            items.append((rid, desc))
+    return items
+
+
+def _build_plan_tree(text: str) -> dict:
+    """test-plan.md → 导图树：章节为分支，需求条目清单的 R 为叶子。
+
+    通用 parse_markdown_outline 会跳过 fenced 块，R 清单（在
+    ```requirements 块内）会整段丢失，因此方案导图走专用建树。
+    """
+    title = _first_heading(text) or "测试方案"
+    children: list[dict] = []
+    req_items = _plan_requirement_items(text)
+    for heading, body in _h2_sections(text):
+        if any(skip in heading for skip in _PLAN_SKIP_SECTIONS):
+            continue
+        if "需求条目" in heading and req_items:
+            nodes = [
+                {"text": f"{rid} {desc}"[:80], "children": []}
+                for rid, desc in req_items
+            ]
+        else:
+            nodes = _section_nodes(heading, body)
+        if nodes:
+            children.append({"text": heading, "children": nodes})
+    if not children:
+        children = [{"text": "（暂无要点）", "children": []}]
+    return {"text": title, "children": children}
+
+
+def write_plan_drawio(plan_path: Path, drawio_path: Path) -> Path:
+    """根据 test-plan.md 写出与 XMind 同构的 Draw.io。"""
+    text = plan_path.read_text(encoding="utf-8")
+    tree = _build_plan_tree(text)
+    drawio_path.parent.mkdir(parents=True, exist_ok=True)
+    drawio_path.write_text(_render_drawio(tree), encoding="utf-8")
+    return drawio_path
+
+
+def write_plan_xmind(plan_path: Path, xmind_path: Path) -> Path:
+    """根据 test-plan.md 写出测试方案思维导图 XMind(.xmind)。"""
+    text = plan_path.read_text(encoding="utf-8")
+    tree = _build_plan_tree(text)
     xmind_path.parent.mkdir(parents=True, exist_ok=True)
     xmind_path.write_bytes(_render_xmind(tree))
     return xmind_path
@@ -362,6 +559,8 @@ def _render_xmind(node: dict) -> bytes:
             "id": sheet_id,
             "class": "sheet",
             "title": title,
+            # 右向逻辑树：所有分支向右展开，避免平衡图左右摊开的散乱观感
+            "structure": "logic-right",
             "rootTopic": _xmind_topic(node),
         }
     ]
