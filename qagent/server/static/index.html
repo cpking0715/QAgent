@@ -389,7 +389,11 @@
     .more.open .more-menu { display: block; }
     .more-menu button {
       display: block; width: 100%; text-align: left; border: 0; background: transparent;
-      padding: 8px 10px; border-radius: 8px; color: var(--text);
+      padding: 7px 10px; border-radius: 8px; color: var(--text); white-space: normal;
+    }
+    .more-menu button small {
+      display: block; margin-top: 3px;
+      color: var(--muted); font-family: var(--mono); font-size: 10.5px; line-height: 1.5;
     }
     .more-menu button:hover { background: var(--hover); }
     .more-menu button:disabled { opacity: .4; cursor: not-allowed; }
@@ -461,6 +465,11 @@
     .dot.cancelled { background: var(--muted); }
     /* ── 标尺步骤条：发丝轨道 + 刻度纹 + 站标方块；DOM/类名与判定逻辑零改动 ── */
     .stepper { display: flex; margin-top: 14px; }
+
+    /* 可作为重生成起点的阶段：悬停提示可点 */
+    .step[data-from] { cursor: pointer; }
+    .step[data-from]:hover { background: var(--hover); border-radius: 6px; }
+    .step[data-from]:hover .lb { color: var(--accent); }
     .step { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 5px; position: relative; }
     .step::before {
       /* 轨道段：细基线 + 毫米刻度纹 */
@@ -745,12 +754,12 @@
         <div class="more" id="moreBox">
           <button class="chip-btn" id="moreBtn" type="button" aria-label="更多操作" title="更多操作"><svg class="svg-i" aria-hidden="true"><use href="#i-more"/></svg></button>
           <div class="more-menu">
-            <button type="button" id="runFull">重新整跑（覆盖全部）</button>
-            <button type="button" id="runAuto" hidden>补齐缺失产物（保留已有）</button>
-            <button type="button" id="runFromPlan" hidden>从测试方案开始重生成</button>
-            <button type="button" id="runFromRisk" hidden>从风险开始重生成</button>
-            <button type="button" id="runFromMatrix" hidden>从覆盖矩阵开始重生成</button>
-            <button type="button" id="runCases">只重生成用例（复用矩阵）</button>
+            <button type="button" id="runFull">重新整跑<small>覆盖全部产物（需求 → 导出）</small></button>
+            <button type="button" id="runAuto" hidden>补齐缺失产物<small>保留已有，只生成缺失环节</small></button>
+            <button type="button" id="runFromPlan" hidden>从测试方案开始重生成<small>覆盖 test-plan.md → risk.md → coverage-matrix.md → testcases.md → qa-review.md → xlsx</small></button>
+            <button type="button" id="runFromRisk" hidden>从风险开始重生成<small>覆盖 risk.md → coverage-matrix.md → testcases.md → qa-review.md → xlsx</small></button>
+            <button type="button" id="runFromMatrix" hidden>从覆盖矩阵开始重生成<small>覆盖 coverage-matrix.md → testcases.md → qa-review.md → xlsx</small></button>
+            <button type="button" id="runCases">只重生成用例<small>复用矩阵；覆盖 testcases.md → qa-review.md → xlsx</small></button>
             <button type="button" id="shareBtn">复制只读分享链接</button>
             <button type="button" id="shareRevokeBtn">撤销只读分享</button>
             <button type="button" id="toggleDrawer">产物预览</button>
@@ -1104,7 +1113,10 @@ function stepperHTML(job) {
     else if (job.status === "failed" && k === idx) { cls = "err"; mark = "×"; }
     else if (job.status === "cancelled" && k === idx) { cls = "cut"; mark = "–"; }
     else if (job.status === "ready" && !complete && k === idx) cls = "act"; // 分段等待确认：下一步高亮（无脉冲）
-    return `<div class="step ${cls}"><span class="nd">${mark}</span><span class="lb">${s[0]}</span></div>`;
+    // 可作为重生成起点的阶段可点击：点阶段 = 从该阶段重生成（文件覆盖范围见悬停提示）
+    const from = FROM_BY_STEP[s[1]];
+    const fromAttr = from ? ` data-from="${from}" title="点击：从「${s[0]}」重生成，覆盖 ${REGEN_FROM[from].files.join("、")}"` : "";
+    return `<div class="step ${cls}"${fromAttr}><span class="nd">${mark}</span><span class="lb">${s[0]}</span></div>`;
   }).join("");
   return `<div class="stepper${live ? " live" : ""}">${cells}</div>`;
 }
@@ -1892,39 +1904,45 @@ $("msgs").addEventListener("click", e => {
   liveExpanded = !liveExpanded;
   if (lastJob) renderThread(lastJob);
 });
-$("runFull").onclick = async () => {
-  $("moreBox").classList.remove("open");
-  if (!current) return;
-  const ok = await uiDialog({
-    title: "重新整跑",
-    message: "将按需求重新生成，已有方案和用例会被覆盖。",
-    okText: "重新生成", danger: true,
-  });
-  if (ok) run("requirements");
+// 重生成语义单一来源：起点 → 会覆盖的产物文件（菜单副标题/确认框/步骤条共用）
+const REGEN_FROM = {
+  requirements: {label: "需求（重新整跑）", files: ["全部产物"]},
+  test_plan: {label: "测试方案", files: ["test-plan.md", "risk.md", "coverage-matrix.md", "testcases.md", "qa-review.md", "testcases.xlsx"]},
+  risk: {label: "风险", files: ["risk.md", "coverage-matrix.md", "testcases.md", "qa-review.md", "testcases.xlsx"]},
+  coverage_matrix: {label: "覆盖矩阵", files: ["coverage-matrix.md", "testcases.md", "qa-review.md", "testcases.xlsx"]},
+  testcases: {label: "用例", files: ["testcases.md", "qa-review.md", "testcases.xlsx"]},
 };
+const FROM_BY_STEP = {
+  test_requirements: "requirements", test_plan: "test_plan", risk: "risk",
+  coverage_matrix: "coverage_matrix", testcases: "testcases",
+};
+async function regenFrom(from) {
+  const meta = REGEN_FROM[from];
+  if (!meta || !current) return;
+  if (jobBusy) { toast("任务正在运行，请先停止再重生成", "err"); return; }
+  const ok = await uiDialog({
+    title: "从「" + meta.label + "」重生成",
+    message: "将重新生成并覆盖：" + meta.files.join("、") + "。之前的产物保留。",
+    okText: "开始重生成", danger: true,
+  });
+  if (ok) run(from);
+}
+$("runFull").onclick = () => { $("moreBox").classList.remove("open"); regenFrom("requirements"); };
 $("runAuto").onclick = () => {
   $("moreBox").classList.remove("open");
   if ($("runAuto").hidden) return;
   run("auto");
 };
-async function _confirmRegenFrom(label, fromStep) {
-  $("moreBox").classList.remove("open");
-  if (!current) return;
-  const ok = await uiDialog({
-    title: "从" + label + "重生成",
-    message: "「" + label + "」及其之后的产物会被重新生成并覆盖，之前的产物保留。",
-    okText: "开始重生成", danger: true,
-  });
-  if (ok) run(fromStep);
-}
-$("runFromPlan").onclick = () => _confirmRegenFrom("测试方案", "test_plan");
-$("runFromRisk").onclick = () => _confirmRegenFrom("风险", "risk");
-$("runFromMatrix").onclick = () => _confirmRegenFrom("覆盖矩阵", "coverage_matrix");
-$("runCases").onclick = () => {
-  $("moreBox").classList.remove("open");
-  if ($("runCases").disabled) return;
-  run("testcases");
-};
+$("runFromPlan").onclick = () => { $("moreBox").classList.remove("open"); regenFrom("test_plan"); };
+$("runFromRisk").onclick = () => { $("moreBox").classList.remove("open"); regenFrom("risk"); };
+$("runFromMatrix").onclick = () => { $("moreBox").classList.remove("open"); regenFrom("coverage_matrix"); };
+$("runCases").onclick = () => { $("moreBox").classList.remove("open"); regenFrom("testcases"); };
+// 步骤条节点可点：点阶段 = 从该阶段重生成（阶段 ↔ 文件 ↔ 操作直接对应）
+document.addEventListener("click", e => {
+  const step = e.target.closest(".step[data-from]");
+  if (!step) return;
+  regenFrom(step.dataset.from);
+});
 async function cancelCurrent() {
   if (!current) return;
   // 立即反馈：流式模式下取消在 chunk 间秒级生效，但状态翻转仍需一次往返
