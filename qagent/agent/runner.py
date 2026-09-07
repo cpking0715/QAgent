@@ -51,6 +51,7 @@ from qagent.pipeline import STEP_ORDER, PipelineStep, init_pipeline, mark_step
 from qagent.rules import load_rules
 from qagent.schema import load_schema
 from qagent.validation import (
+    ensure_risk_coverage,
     full_validate,
     validate_matrix,
 )
@@ -228,18 +229,18 @@ class QAgentRunner:
         path.write_text(content, encoding="utf-8")
 
     def _export_mindmap(self) -> None:
-        # drawio 已不再自动输出（文件用本地默认应用打开）；需要时 qagent mindmap 手动转
+        # 方案思维导图（交付物）：树源自 test-plan.md；方案不存在则静默跳过（续跑早期阶段）
+        plan = self.config.resolve_artifact(self.config.test_plan_path)
+        if not plan.is_file():
+            return
         try:
-            from qagent.exporters.mindmap import write_requirements_xmind
+            from qagent.exporters.mindmap import write_plan_xmind
 
-            write_requirements_xmind(
-                self.config.test_requirements_path,
-                self.config.test_requirements_xmind_path,
-            )
-            if self.config.test_requirements_xmind_path.is_file():
-                self._log(f"已写出 {self.config.test_requirements_xmind_path.name}")
+            write_plan_xmind(plan, self.config.test_plan_xmind_path)
+            if self.config.test_plan_xmind_path.is_file():
+                self._log(f"已写出 {self.config.test_plan_xmind_path.name}")
         except (OSError, ValueError) as exc:
-            self._log(f"WARNING: test-requirements.xmind 未生成: {exc}")
+            self._log(f"WARNING: test-plan.xmind 未生成: {exc}")
 
     def _finalize_cases(
         self, cases: list[dict], matrix_rows: list[CoverageRow],
@@ -440,7 +441,9 @@ class QAgentRunner:
             return None
         if start_from == "auto":
             for key in _RESUME_KEYS:
-                if not self._UPSTREAM_PATHS[key][1](self.config).is_file():
+                if not self.config.resolve_artifact(
+                    self._UPSTREAM_PATHS[key][1](self.config)
+                ).is_file():
                     return key
             return "testcases"
         if start_from not in self._UPSTREAM_NEEDS:
@@ -452,19 +455,22 @@ class QAgentRunner:
         state = _FlowState()
         needs = self._UPSTREAM_NEEDS[start]
         missing = [
-            f"续跑缺少产物 {self._UPSTREAM_PATHS[key][0]}: {self._UPSTREAM_PATHS[key][1](self.config)}"
+            f"续跑缺少产物 {self._UPSTREAM_PATHS[key][0]}: {self.config.resolve_artifact(self._UPSTREAM_PATHS[key][1](self.config))}"
             for key in needs
-            if not self._UPSTREAM_PATHS[key][1](self.config).is_file()
+            if not self.config.resolve_artifact(
+                self._UPSTREAM_PATHS[key][1](self.config)
+            ).is_file()
         ]
         if missing:
             return missing
         for key in needs:
-            path = self._UPSTREAM_PATHS[key][1](self.config)
+            path = self.config.resolve_artifact(self._UPSTREAM_PATHS[key][1](self.config))
             content = path.read_text(encoding="utf-8")
             setattr(state, _STATE_ATTR[key], content)
         if "coverage_matrix" in needs:
             try:
-                state.matrix_rows = parse_coverage_matrix(self.config.coverage_matrix_path)
+                matrix_path = self.config.resolve_artifact(self.config.coverage_matrix_path)
+                state.matrix_rows = parse_coverage_matrix(matrix_path)
             except ValueError as exc:
                 return [str(exc)]
         return state
@@ -592,7 +598,7 @@ class QAgentRunner:
         def reuse_existing(key: str) -> bool:
             """auto 模式：产物文件已存在则复用其内容并跳过该步生成。"""
             label, path_fn, step_enum = self._UPSTREAM_PATHS[key]
-            path = path_fn(self.config)
+            path = self.config.resolve_artifact(path_fn(self.config))
             if not path.is_file():
                 return False
             if key == "coverage_matrix":
@@ -696,8 +702,8 @@ class QAgentRunner:
     def _collect_artifacts(self) -> dict[str, Path]:
         return {
             "test_requirements": self.config.test_requirements_path,
-            "test_requirements_xmind": self.config.test_requirements_xmind_path,
             "test_plan": self.config.test_plan_path,
+            "test_plan_xmind": self.config.test_plan_xmind_path,
             "risk": self.config.risk_path,
             "coverage_matrix": self.config.coverage_matrix_path,
             "testcases": self.config.testcases_path,
@@ -726,7 +732,6 @@ class QAgentRunner:
         state.treq = extract_document(self.llm.complete(sys_prompt, user_prompt))
         self._log(f"Step {n}/{_total} 完成，耗时 {time.perf_counter() - t0:.0f}s")
         self._write(self.config.test_requirements_path, state.treq)
-        self._export_mindmap()
         mark_step(self.config, step, requirement_path)
         result.steps_completed.append("test_requirements")
 
@@ -745,6 +750,8 @@ class QAgentRunner:
         state.plan = extract_document(self.llm.complete(sys_prompt, user_prompt))
         self._log(f"Step {n}/{_total} 完成，耗时 {time.perf_counter() - t0:.0f}s")
         self._write(self.config.test_plan_path, state.plan)
+        # 方案思维导图（交付物）随方案落盘即时更新
+        self._export_mindmap()
         mark_step(self.config, step)
         result.steps_completed.append("test_plan")
 
@@ -881,11 +888,36 @@ class QAgentRunner:
             f"需重生成场景：{listed or '见 QA Review WEAK 行'}"
         ]
 
+    def _ensure_risk_cases(self, state: _FlowState) -> bool:
+        """HIGH/CRITICAL 风险保底自愈：缺所需优先级关联用例时脚本补齐。
+
+        在校验前执行：否则该类缺口会打进 LLM 修正循环，修不好即整跑失败。
+        返回是否新增了用例（需重写用例/评审文件）。
+        """
+        risk_path = self.config.risk_path
+        if not risk_path.is_file() or not state.matrix_rows:
+            return False
+        try:
+            risks = parse_risks(risk_path)
+        except ValueError:
+            return False
+        before = len(state.cases)
+        state.cases, notes = ensure_risk_coverage(
+            state.cases, risks, self.schema, state.matrix_rows,
+        )
+        for note in notes:
+            self._log(f"  {note}")
+        return len(state.cases) != before
+
     def _step_validate(self, state: _FlowState, result: RunResult) -> bool:
         step = PipelineStep.VALIDATE
         n = self._stepno(step)
         _total = len(STEP_ORDER)
         self._notify_step(step)
+        if self._ensure_risk_cases(state):
+            # 保底用例落盘：否则磁盘上的 testcases.md 仍缺，校验照旧报错
+            state.cases_content = self._write_cases(state.cases)
+            state.review_content = self._write_review(state.matrix_rows, state.cases)
         for attempt in range(1, self.config.retry_limit + 1):
             self._log(
                 f"Step {n}/{_total} 校验（第 {attempt}/{self.config.retry_limit} 次）...",

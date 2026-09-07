@@ -6,6 +6,7 @@ full_validate 是对全部产物的编排校验（CLI / Runner / 对话修订工
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from qagent.parsing import (
     CoverageRow,
     ReviewTraceRow,
     RiskItem,
+    case_from_matrix_row,
     is_stub_case,
     parse_cases,
     parse_coverage_matrix,
@@ -56,9 +58,13 @@ def full_validate(
     outcome = ValidateOutcome()
     cases_path = cases_path or config.testcases_path
     plan_path = plan_path or config.test_plan_path
-    risk_path = risk_path or config.risk_path
-    matrix_path = matrix_path or config.coverage_matrix_path
-    review_path = review_path or config.qa_review_path
+    # 中间产物读取兼容历史顶层文件（resolve_artifact：.qagent/ 优先，顶层兜底）
+    if risk_path is None:
+        risk_path = config.resolve_artifact(config.risk_path)
+    if matrix_path is None:
+        matrix_path = config.resolve_artifact(config.coverage_matrix_path)
+    if review_path is None:
+        review_path = config.resolve_artifact(config.qa_review_path)
     schema = load_schema(config.schema_path)
 
     try:
@@ -320,15 +326,96 @@ def validate_risk_coverage(
             and any(ref in ref_ids(case) for ref in risk.requirement_refs)
         ]
         if not related_cases and not risk.requirement_refs:
-            related_cases = [
-                case for case in cases
-                if str(case.get("priority")) == risk.case_priority
-            ]
+            # 「对应用例优先级」支持复合写法（P0/P1），拆分后匹配
+            fallback = {
+                part.strip() for part in re.split(r"[/、,;；]", risk.case_priority or "")
+                if part.strip()
+            }
+            if fallback:
+                related_cases = [
+                    case for case in cases
+                    if str(case.get("priority")) in fallback
+                ]
 
         priorities = {str(case.get("priority")) for case in related_cases}
         if not priorities.intersection(required_priorities):
+            refs_text = "、".join(risk.requirement_refs) if risk.requirement_refs else "（未填关联需求）"
             errors.append(
-                f"{risk.risk_id} ({risk.zone}): 需要 {sorted(required_priorities)} "
-                f"用例，当前关联用例优先级 {sorted(priorities) or ['无']}")
+                f"{risk.risk_id} ({risk.zone}) 关联 {refs_text}：需要 {sorted(required_priorities)} "
+                f"用例，当前关联用例优先级 {sorted(priorities) or ['无']}——"
+                f"请为 {refs_text} 补 {sorted(required_priorities)} 用例，"
+                f"或修正 risk.md 的关联需求")
 
     return errors, warnings
+
+
+def ensure_risk_coverage(
+    cases: list[dict],
+    risks: list[RiskItem],
+    schema: TestcaseSchema,
+    matrix_rows: list["CoverageRow"],
+) -> tuple[list[dict], list[str]]:
+    """HIGH/CRITICAL 风险缺所需优先级的关联用例时，脚本补保底用例。
+
+    与 ensure_requirements_have_cases 同思路：校验发现的缺口优先脚本
+    自愈（保底用例挂在该风险的关联需求上，优先级取分区的最低要求，
+    id 用 TC-RK-<序号> 避免与场景用例冲突），而不是把整跑打进失败重试。
+    返回 (cases, notes)；notes 为无法自愈时的可读缺口说明。
+    """
+    notes: list[str] = []
+    by_req: dict[str, CoverageRow] = {}
+    for row in matrix_rows:
+        by_req.setdefault(row.requirement_id, row)
+    taken = {str(c.get("id")) for c in cases}
+
+    def _free_id(index: int) -> str:
+        n = index
+        while f"TC-RK-{n:03d}" in taken:
+            n += 1
+        return f"TC-RK-{n:03d}"
+
+    for index, risk in enumerate(risks, start=1):
+        required = sorted(
+            schema.risk_zones.get(risk.zone, {}).get("required_priorities") or []
+        )
+        if not required:
+            continue
+        refs = list(risk.requirement_refs)
+        related = [
+            c for c in cases
+            if refs and any(ref in ref_ids(c) for ref in refs)
+        ]
+        if any(str(c.get("priority")) in required for c in related):
+            continue
+        rid = next((ref for ref in refs if ref in by_req), None)
+        if rid is None:
+            notes.append(
+                f"{risk.risk_id}({risk.zone}) 需要最低 {required[0]} 用例，"
+                f"但关联需求 {'、'.join(refs) or '（未填）'} 在覆盖矩阵中不存在，"
+                "无法自动补齐——请修正 risk.md 的关联需求，或补充对应用例"
+            )
+            continue
+        row = by_req[rid]
+        # 取分区的最低要求优先级（CRITICAL→P0、HIGH→P1），不过度升级
+        priority = required[-1]
+        case_id = _free_id(index)
+        taken.add(case_id)
+        cases.append({
+            "id": case_id,
+            "title": f"{risk.risk_id}({risk.zone}) 保底：{row.scenario}"[:80],
+            "priority": priority,
+            "type": "功能",
+            "preconditions": [],
+            "steps": [
+                f"触发风险场景：{risk.description or row.scenario}",
+                f"按「{row.scenario}」的判定方式确认风险未导致失效",
+            ],
+            "expected": row.oracle or "风险场景下系统行为符合需求",
+            "design_method": "错误推测",
+            "requirement_ref": rid,
+        })
+        notes.append(
+            f"风险保底：{risk.risk_id}({risk.zone}) 缺 {'/'.join(required)} 关联用例，"
+            f"已补 {case_id}（{priority}，关联 {rid}）"
+        )
+    return cases, notes
