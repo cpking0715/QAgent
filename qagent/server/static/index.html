@@ -167,20 +167,20 @@
     .pipe-live:not([hidden]) { display: flex; }
     .pipe-live .stepper { flex: 1; margin-top: 0; }
     .pipe-live-meta {
-      flex: none; max-width: 240px; text-align: right;
+      flex: none; max-width: 320px; text-align: right;
       font-family: var(--mono); font-size: 11px; color: var(--muted);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       font-variant-numeric: tabular-nums;
     }
     .welcome {
-      max-width: 720px; margin: 7vh auto 0; text-align: center; padding: 0 24px;
+      max-width: 860px; margin: 7vh auto 0; text-align: center; padding: 0 24px;
     }
     .welcome h1 {
       font-family: var(--serif-display);
       font-size: 32px; font-weight: 600; letter-spacing: .02em;
       margin: 0 0 12px;
     }
-    .welcome p { color: var(--muted); margin: 0 auto 6px; max-width: 460px; font-size: 14px; line-height: 1.8; }
+    .welcome p { color: var(--muted); margin: 0 auto 6px; max-width: 560px; font-size: 14px; line-height: 1.8; }
     /* 工序总览：由 STEPS 常量运行时渲染，站间发丝虚线 */
     .pipe { display: flex; align-items: center; justify-content: center; margin: 26px auto 28px; max-width: 560px; }
     .p-st { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 0 2px; min-width: 42px; }
@@ -192,7 +192,7 @@
     }
     .p-st b { font-weight: 500; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
     .p-link { width: 12px; height: 1px; border-top: 1px dashed var(--line-strong); flex: none; }
-    .suggest { display: flex; flex-direction: column; gap: 8px; max-width: 400px; margin: 0 auto; }
+    .suggest { display: flex; flex-direction: column; gap: 8px; max-width: 440px; margin: 0 auto; }
     .suggest button {
       display: flex; align-items: center; gap: 10px; text-align: left;
       border: 1px solid var(--line); background: rgba(28, 32, 39, .88);
@@ -204,7 +204,7 @@
     }
     .suggest button:hover { border-color: var(--accent-line); background: var(--accent-soft); }
     .suggest button:hover::before { transform: rotate(45deg); background: var(--accent); }
-    .row { max-width: 760px; margin: 0 auto; padding: 6px 24px; display: flex; gap: 12px; }
+    .row { max-width: min(1080px, 100%); margin: 0 auto; padding: 6px 24px; display: flex; gap: 12px; }
     .row.user { justify-content: flex-end; }
     .avatar {
       width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0;
@@ -213,7 +213,7 @@
       font-family: var(--mono); font-size: 10px; font-weight: 600;
     }
     .bubble {
-      max-width: min(640px, calc(100% - 44px));
+      max-width: min(880px, calc(100% - 44px));
       padding: 11px 14px; border-radius: var(--r-m); white-space: pre-wrap; word-break: break-word;
     }
     /* 助手：素排文字 + 左侧发丝线，半透明衬底隔离格线 */
@@ -256,7 +256,7 @@
       background: var(--surface); border-radius: var(--r-l); padding: 14px 16px;
       border: 1px solid var(--line); border-top: 2px solid var(--accent);  /* 检验单的青瓷标签线 */
       box-shadow: var(--shadow-sm);
-      min-width: 280px; width: min(560px, 100%);
+      min-width: 280px; width: min(880px, 100%);
       white-space: normal;
     }
     .card-eyebrow {
@@ -330,7 +330,7 @@
     .composer-wrap { padding: 8px 24px 16px; }
     /* 命令条：贴底工作面板，不再是悬浮药丸 */
     .composer {
-      max-width: 760px; margin: 0 auto;
+      max-width: min(1080px, 100%); margin: 0 auto;
       background: var(--surface); border: 1px solid var(--line-strong);
       border-radius: var(--r-xl); box-shadow: var(--shadow-sm);
       padding: 10px 12px 10px 14px;
@@ -595,6 +595,14 @@
     .tbl tbody tr:hover td { background: var(--hover); }
     .tbl tbody tr:last-child td { border-bottom: none; }
     .tbl td:first-child { font-weight: 500; }
+    /* 长文本列（步骤/预期/判定…）换行展示：ID/优先级等短列保持 nowrap 纵向对齐，
+       多数表在加宽后的容器内完全免横滚 */
+    .tbl td[data-col^="步骤"], .tbl td[data-col^="预期"], .tbl td[data-col^="判定方式"],
+    .tbl td[data-col^="描述"], .tbl td[data-col^="说明"], .tbl td[data-col^="要点"],
+    .tbl td[data-col^="场景摘要"], .tbl td[data-col^="边界"], .tbl td[data-col^="风险描述"],
+    .tbl td[data-col^="测试要点"], .tbl td[data-col^="内容"] {
+      white-space: normal; min-width: 200px; max-width: 340px; vertical-align: top;
+    }
     /* 特异性须高于后文的 .md-body code / .bubble code，否则药丸底色被通用 code 覆盖 */
     .tbl code.tid, .md-body code.tid, .bubble.chat-md code.tid {
       font-family: var(--mono); font-size: 11.5px; line-height: 1;
@@ -958,7 +966,7 @@ function mdToHtml(src) {
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) { rows.push(cells(lines[i].trim())); i++; }
       i--;
       let tbl = '<div class="tbl"><table><thead><tr>' + head.map(c => "<th>" + tcell(c) + "</th>").join("") + "</tr></thead><tbody>";
-      for (const r of rows) tbl += "<tr>" + r.map(c => "<td>" + tcell(c) + "</td>").join("") + "</tr>";
+      for (const r of rows) tbl += "<tr>" + r.map((c, i) => `<td data-col="${esc(head[i] || "")}">${tcell(c)}</td>`).join("") + "</tr>";
       out.push(tbl + "</tbody></table></div>");
       continue;
     }
@@ -1336,7 +1344,7 @@ function chatToHtml(text) {
     const rows = tableBuf.map(r => r.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(c => c.trim()));
     const head = rows[0];
     let tbl = '<div class="tbl"><table><thead><tr>' + head.map(c => "<th>" + tcell(c) + "</th>").join("") + "</tr></thead><tbody>";
-    for (const r of rows.slice(2)) tbl += "<tr>" + r.map(c => "<td>" + tcell(c) + "</td>").join("") + "</tr>";
+    for (const r of rows.slice(2)) tbl += "<tr>" + r.map((c, i) => `<td data-col="${esc(head[i] || "")}">${tcell(c)}</td>`).join("") + "</tr>";
     out.push(tbl + "</tbody></table></div>");
     tableBuf = [];
   };
