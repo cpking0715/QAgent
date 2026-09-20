@@ -47,7 +47,15 @@ def _run_validate(config, cases_path: Path, plan_path: Path, risk_path: Path | N
     return 0
 
 
-def _run_export(config, cases_path: Path, out_path: Path, plan_path: Path | None, skip_validate: bool) -> int:
+def _run_export(
+    config,
+    cases_path: Path,
+    out_path: Path,
+    plan_path: Path | None,
+    skip_validate: bool,
+    fmt: str = "xlsx",
+    confirmed: bool = False,
+) -> int:
     schema = load_schema(config.schema_path)
     try:
         cases = parse_cases(cases_path)
@@ -68,7 +76,13 @@ def _run_export(config, cases_path: Path, out_path: Path, plan_path: Path | None
             print("FAILED: 用例未通过校验，拒绝导出。请先修正或使用 --force。")
             return 1
 
-    exporter = get_exporter("xlsx")
+    if fmt == "ming-qa":
+        # ming-qa 侧用例文件名即模块名（.qa-agent/cases/<module>.json）
+        from qagent.exporters.ming_qa import MingQaExporter
+
+        exporter = MingQaExporter(status="confirmed" if confirmed else "draft")
+    else:
+        exporter = get_exporter(fmt)
     output = exporter.export(ExportContext(output_path=out_path, schema=schema, cases=cases))
     print(f"OK: 已导出 {len(cases)} 条用例到 {output}")
     mark_step(config, PipelineStep.EXPORT)
@@ -87,8 +101,18 @@ def cmd_export(args: argparse.Namespace) -> int:
     config = resolve_config(overrides={"output_dir": str(args.out_dir) if args.out_dir else None})
     cases_path = args.cases or config.testcases_path
     plan_path = None if args.force else (args.plan or config.test_plan_path)
-    out_path = args.out or config.testcases_xlsx_path
-    return _run_export(config, cases_path, out_path, plan_path, skip_validate=args.force)
+    fmt = getattr(args, "format", "xlsx")
+    if fmt == "ming-qa":
+        # ming-qa 默认落到 .qa-agent/cases/，文件名即模块名
+        default_out = config.output_dir / ".qa-agent" / "cases" / "qagent.json"
+        out_path = args.out or default_out
+    else:
+        out_path = args.out or config.testcases_xlsx_path
+    return _run_export(
+        config, cases_path, out_path, plan_path,
+        skip_validate=args.force, fmt=fmt,
+        confirmed=getattr(args, "confirmed", False),
+    )
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -389,12 +413,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument("--out", type=Path, help="输出目录（读取 qagent.yaml）")
     p_validate.set_defaults(func=cmd_validate)
 
-    p_export = sub.add_parser("export", help="导出 testcases.xlsx")
+    p_export = sub.add_parser("export", help="导出 testcases.xlsx 或 ming-qa 用例 JSON")
     p_export.add_argument("cases", type=Path, nargs="?", help="testcases.md 路径")
-    p_export.add_argument("--out", type=Path, help="输出 xlsx 路径")
+    p_export.add_argument("--out", type=Path, help="输出路径（xlsx 或 <module>.json）")
     p_export.add_argument("--plan", type=Path, help="test-plan.md（校验后导出）")
     p_export.add_argument("--out-dir", type=Path, help="输出目录")
     p_export.add_argument("--force", action="store_true", help="跳过校验强制导出")
+    p_export.add_argument(
+        "--format", choices=["xlsx", "ming-qa"], default="xlsx",
+        help="导出格式；ming-qa 输出 .qa-agent/cases/<module>.json 供执行侧流水线消费",
+    )
+    p_export.add_argument(
+        "--confirmed", action="store_true",
+        help="（ming-qa）用例已在 QAgent 侧人工确认，导出 status=confirmed",
+    )
     p_export.set_defaults(func=cmd_export)
 
     p_check = sub.add_parser("check", help="校验 output 目录全部产物")

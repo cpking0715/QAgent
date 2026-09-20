@@ -24,7 +24,10 @@ def get_exporter(name: str) -> Exporter:
     if name == "xlsx":
         from qagent.exporters.xlsx import XlsxExporter
         return XlsxExporter()
-    raise ValueError(f"未知导出器: {name}，可用: xlsx")
+    if name == "ming-qa":
+        from qagent.exporters.ming_qa import MingQaExporter
+        return MingQaExporter()
+    raise ValueError(f"未知导出器: {name}，可用: xlsx, ming-qa")
 
 
 def export_cases_xlsx(output_path: Path, schema: TestcaseSchema, cases: list[dict]) -> Path:
