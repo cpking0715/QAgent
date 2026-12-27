@@ -230,14 +230,23 @@ class QAgentService:
                 dest.write_bytes(data)
                 seeded.append(canonical)
         if seeded:
-            if "test-plan.md" in seeded:
-                # 已写好的测试方案直接出方案导图，交付物列表立即可见
-                try:
-                    from qagent.exporters.mindmap import write_plan_xmind
+            # 已写好的产物直接出导图，交付物列表立即可见（种子可能在 .qagent/ 下）
+            try:
+                from qagent.exporters.mindmap import (
+                    write_plan_xmind, write_requirements_xmind,
+                )
 
-                    write_plan_xmind(out / "test-plan.md", out / "test-plan.xmind")
-                except (OSError, ValueError) as exc:
-                    logger.warning("种子方案导图生成失败 job=%s: %s", meta.id, exc)
+                if "test-plan.md" in seeded:
+                    write_plan_xmind(
+                        locate_artifact(out, "test-plan.md"), out / "test-plan.xmind",
+                    )
+                if "test-requirements.md" in seeded:
+                    write_requirements_xmind(
+                        locate_artifact(out, "test-requirements.md"),
+                        out / "test-requirements.xmind",
+                    )
+            except (OSError, ValueError) as exc:
+                logger.warning("种子导图生成失败 job=%s: %s", meta.id, exc)
             self.store.refresh_artifacts(meta.id)
             labels = "、".join(_SEED_LABELS.get(c, c) for c in seeded)
             self.store.append_chat(meta.id, "assistant", SEED_NOTE.format(labels=labels))
@@ -906,5 +915,15 @@ class QAgentService:
                 write_plan_xmind(path, self.store.output_dir(job_id) / "test-plan.xmind")
             except (OSError, ValueError) as exc:
                 logger.warning("方案导图更新失败 job=%s: %s", job_id, exc)
+        if safe == "test-requirements.md":
+            # 需求导图随正文更新
+            try:
+                from qagent.exporters.mindmap import write_requirements_xmind
+
+                write_requirements_xmind(
+                    path, self.store.output_dir(job_id) / "test-requirements.xmind",
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning("需求导图更新失败 job=%s: %s", job_id, exc)
         self.store.refresh_artifacts(job_id)
         return self.get_job(job_id)

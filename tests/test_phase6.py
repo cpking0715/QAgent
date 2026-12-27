@@ -9,7 +9,7 @@ import pytest
 
 from fixtures_loader import mock_responses  # noqa: F401  (pytest fixture)
 from qagent.agent.llm import MockLLM
-from qagent.server.jobs import JobStore
+from qagent.server.jobs import JobStore, locate_artifact
 from qagent.server.service import QAgentService
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -43,7 +43,7 @@ def test_create_job_seeds_recognized_artifacts(tmp_path):
     assert job["awaiting_scope"] is False
     out = store.output_dir(job_id)
     for name in ("test-requirements.md", "test-plan.md", "coverage-matrix.md"):
-        assert (out / name).is_file(), name
+        assert locate_artifact(out, name).is_file(), name
     arts = job["artifacts"] or {}
     assert {"test_requirements", "test_plan", "coverage_matrix"} <= set(arts)
     # 已写好需求 → 导图立即可下载
@@ -66,8 +66,8 @@ def test_auto_run_fills_missing_only(tmp_path, mock_responses):
         ("coverage-matrix.md", _fixture("coverage-matrix.md")),
     ])
     job_id = job["id"]
-    plan_before = (store.output_dir(job_id) / "test-plan.md").read_bytes()
-    matrix_before = (store.output_dir(job_id) / "coverage-matrix.md").read_bytes()
+    plan_before = locate_artifact(store.output_dir(job_id), "test-plan.md").read_bytes()
+    matrix_before = locate_artifact(store.output_dir(job_id), "coverage-matrix.md").read_bytes()
 
     public = service.start_run(job_id, "auto")
     assert public["status"] == "running"
@@ -78,8 +78,8 @@ def test_auto_run_fills_missing_only(tmp_path, mock_responses):
     assert (out / "testcases.xlsx").is_file()
     assert got["case_count"] > 0
     # 已写好的产物原样保留
-    assert (out / "test-plan.md").read_bytes() == plan_before
-    assert (out / "coverage-matrix.md").read_bytes() == matrix_before
+    assert locate_artifact(out, "test-plan.md").read_bytes() == plan_before
+    assert locate_artifact(out, "coverage-matrix.md").read_bytes() == matrix_before
     # 方案/矩阵没有走 LLM 重新生成（无对应 prompt 调用）
     joined = " ".join(user for _, user in llm.calls)
     assert "覆盖矩阵" not in joined
@@ -95,7 +95,7 @@ def test_auto_run_generates_missing_requirements(tmp_path, mock_responses):
     ])
     job_id = job["id"]
     out = store.output_dir(job_id)
-    plan_before = (out / "test-plan.md").read_bytes()
+    plan_before = locate_artifact(out, "test-plan.md").read_bytes()
 
     service.start_run(job_id, "auto")
     got = _wait_ready(service, job_id)
@@ -104,7 +104,7 @@ def test_auto_run_generates_missing_requirements(tmp_path, mock_responses):
     assert (out / "risk.md").is_file()
     assert (out / "testcases.xlsx").is_file()
     # 用户写好的方案未被覆盖
-    assert (out / "test-plan.md").read_bytes() == plan_before
+    assert locate_artifact(out, "test-plan.md").read_bytes() == plan_before
 
 
 def test_auto_run_reuses_existing_testcases_without_llm(tmp_path):

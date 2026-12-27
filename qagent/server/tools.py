@@ -119,19 +119,21 @@ def patch_plan(
 def upsert_cases(store: JobStore, job_id: str, incoming: list[dict]) -> str:
     config = job_config(store, job_id)
     # 新增用例依赖方案（requirement_ref 归一）与矩阵（场景→需求映射），缺一拒绝写入，
-    # 防止在空任务上凭空造出无追溯的孤儿用例文件
-    if not config.test_plan_path.is_file():
+    # 防止在空任务上凭空造出无追溯的孤儿用例文件（中间产物可能在 .qagent/ 下）
+    plan_path = config.resolve_artifact(config.test_plan_path)
+    matrix_path = config.resolve_artifact(config.coverage_matrix_path)
+    if not plan_path.is_file():
         raise FileNotFoundError("还没有 test-plan.md，无法新增用例（请先完成方案阶段）")
-    if not config.coverage_matrix_path.is_file():
+    if not matrix_path.is_file():
         raise FileNotFoundError("还没有 coverage-matrix.md，无法校验用例追溯")
     existing: list[dict] = []
     if config.testcases_path.is_file():
         existing = parse_cases(config.testcases_path)
-    req_items = parse_requirement_items(config.test_plan_path)
-    req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(config.test_plan_path)
+    req_items = parse_requirement_items(plan_path)
+    req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(plan_path)
     sc_to_req = {
         row.scenario_id: row.requirement_id
-        for row in parse_coverage_matrix(config.coverage_matrix_path)
+        for row in parse_coverage_matrix(matrix_path)
     }
     cleaned = [
         normalize_case(dict(case), req_ids, sc_to_req, req_items=req_items)
@@ -158,18 +160,20 @@ def validate_and_export(store: JobStore, job_id: str, fill_gaps: bool = True) ->
     cases: list[dict] | None = None
     rows = None
     # 产物不完整时必须如实报告缺失，不能静默跳过校验后兜底返回成功
+    matrix_path = config.resolve_artifact(config.coverage_matrix_path)
     missing = [
         name for name, path in (
             ("testcases.md", config.testcases_path),
-            ("coverage-matrix.md", config.coverage_matrix_path),
+            ("coverage-matrix.md", matrix_path),
         ) if not path.is_file()
     ]
     # 只解析一次，供补齐/渲染/导出共用（校验仍独立读盘验证真实产物）
     if not missing:
         cases = parse_cases(config.testcases_path)
-        rows = parse_coverage_matrix(config.coverage_matrix_path)
-        if fill_gaps and config.test_plan_path.is_file():
-            req_items = parse_requirement_items(config.test_plan_path)
+        rows = parse_coverage_matrix(matrix_path)
+        plan_path = config.resolve_artifact(config.test_plan_path)
+        if fill_gaps and plan_path.is_file():
+            req_items = parse_requirement_items(plan_path)
             req_ids = {rid for rid, _ in req_items}
             sc_to_req = {row.scenario_id: row.requirement_id for row in rows}
             for case in cases:
@@ -178,11 +182,12 @@ def validate_and_export(store: JobStore, job_id: str, fill_gaps: bool = True) ->
             for case in cases:
                 normalize_case(case, req_ids, sc_to_req, req_items=req_items)
             _write_cases_and_xlsx(config, cases)
-    if config.test_requirements_path.is_file():
+    treq_path = config.resolve_artifact(config.test_requirements_path)
+    if treq_path.is_file():
         from qagent.exporters.mindmap import write_requirements_xmind
 
         write_requirements_xmind(
-            config.test_requirements_path,
+            treq_path,
             config.test_requirements_xmind_path,
         )
     if cases is not None and rows is not None:

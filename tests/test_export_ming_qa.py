@@ -52,11 +52,23 @@ def test_单条用例字段映射(valid_cases, tmp_path):
     assert first["title"] == first["operationPath"]
     # 整体预期 → 断言；逐步 expected 是执行侧事实，必须留空不硬造
     assert first["businessAssertions"] == ["注册成功"]
+    assert first["expected"] == ["注册成功"]
     assert first["businessStateAfter"] == "注册成功"
     assert all(step["expected"] is None for step in first["steps"])
     assert first["steps"][0] == {"step": 1, "action": "输入未注册手机号", "expected": None}
     # 执行结果必须初始为空
     assert first["result"] == {"executedAt": None, "outcome": None}
+
+
+def test_ming_qa校验器必填集齐(valid_cases, tmp_path):
+    """单条用例必须带齐 ming-qa validate-cases 的必填字段与合法枚举值。"""
+    payload = _export(valid_cases, tmp_path)
+    for case in payload["cases"]:
+        assert case["module"] == payload["module"]
+        assert case["layer"] == "unknown"
+        assert case["automation"] == "candidate"
+        assert case["source"] == ["qagent export"]
+        assert case["status"] in {"draft", "confirmed"}
 
 
 def test_QAgent独有字段透传不丢失(valid_cases, tmp_path):

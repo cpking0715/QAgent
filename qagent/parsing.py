@@ -735,6 +735,26 @@ def _parse_table_row(line: str) -> list[str]:
     return parts
 
 
+_RANGE_RE = re.compile(r"^R(\d+)[\-~—至]R?(\d+)$")
+
+
+def _expand_requirement_refs(raw: str) -> list[str]:
+    """拆分关联需求字段；支持区间写法（R37-R40 → R37..R40，防溢出截断到 500）。"""
+    refs: list[str] = []
+    for part in re.split(r"[,、/;；]", raw or ""):
+        token = part.strip()
+        if not token:
+            continue
+        m = _RANGE_RE.match(token)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo <= hi <= lo + 500:
+                refs.extend(f"R{i}" for i in range(lo, hi + 1))
+                continue
+        refs.append(token)
+    return refs
+
+
 def parse_risks(risk_path: Path) -> list[RiskItem]:
     """从 risk.md 风险清单表格解析 RK 条目。"""
     text = risk_path.read_text(encoding="utf-8")
@@ -761,8 +781,7 @@ def parse_risks(risk_path: Path) -> list[RiskItem]:
             continue
 
         row = {headers[i]: cells[i] if i < len(cells) else "" for i in range(len(headers))}
-        req_raw = row.get("关联需求", "")
-        reqs = [part.strip() for part in re.split(r"[,、/]", req_raw) if part.strip()]
+        reqs = _expand_requirement_refs(row.get("关联需求", ""))
 
         try:
             impact = int(row.get("影响度", "0"))

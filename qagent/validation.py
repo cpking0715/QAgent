@@ -57,7 +57,8 @@ def full_validate(
     """
     outcome = ValidateOutcome()
     cases_path = cases_path or config.testcases_path
-    plan_path = plan_path or config.test_plan_path
+    # 中间产物读取兼容历史顶层文件（resolve_artifact：.qagent/ 优先，顶层兜底）
+    plan_path = plan_path or config.resolve_artifact(config.test_plan_path)
     # 中间产物读取兼容历史顶层文件（resolve_artifact：.qagent/ 优先，顶层兜底）
     if risk_path is None:
         risk_path = config.resolve_artifact(config.risk_path)

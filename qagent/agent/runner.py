@@ -245,11 +245,12 @@ class QAgentRunner:
     def _finalize_cases(
         self, cases: list[dict], matrix_rows: list[CoverageRow],
     ) -> list[dict]:
+        plan_path = self.config.resolve_artifact(self.config.test_plan_path)
         try:
-            req_items = parse_requirement_items(self.config.test_plan_path)
+            req_items = parse_requirement_items(plan_path)
         except ValueError as exc:
             raise RuntimeError(f"测试方案无法解析，用例规整终止: {exc}") from exc
-        req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(self.config.test_plan_path)
+        req_ids = {rid for rid, _ in req_items} or parse_requirement_ids(plan_path)
         sc_to_req = {row.scenario_id: row.requirement_id for row in matrix_rows}
         before = len(cases)
         for case in cases:
@@ -289,7 +290,7 @@ class QAgentRunner:
         risk_content: str,
     ) -> str:
         try:
-            items = parse_requirement_items(self.config.test_plan_path)
+            items = parse_requirement_items(self.config.resolve_artifact(self.config.test_plan_path))
         except ValueError as exc:
             # 上游产物格式滑坡转为可读错误（CLI/服务端均按 RuntimeError 呈现），
             # 不再以裸 traceback / 无意义异常串结束整跑
@@ -702,6 +703,7 @@ class QAgentRunner:
     def _collect_artifacts(self) -> dict[str, Path]:
         return {
             "test_requirements": self.config.test_requirements_path,
+            "test_requirements_xmind": self.config.test_requirements_xmind_path,
             "test_plan": self.config.test_plan_path,
             "test_plan_xmind": self.config.test_plan_xmind_path,
             "risk": self.config.risk_path,
@@ -732,6 +734,17 @@ class QAgentRunner:
         state.treq = extract_document(self.llm.complete(sys_prompt, user_prompt))
         self._log(f"Step {n}/{_total} 完成，耗时 {time.perf_counter() - t0:.0f}s")
         self._write(self.config.test_requirements_path, state.treq)
+        try:
+            from qagent.exporters.mindmap import write_requirements_xmind
+
+            write_requirements_xmind(
+                self.config.test_requirements_path,
+                self.config.test_requirements_xmind_path,
+            )
+            if self.config.test_requirements_xmind_path.is_file():
+                self._log(f"已写出 {self.config.test_requirements_xmind_path.name}")
+        except (OSError, ValueError) as exc:
+            self._log(f"WARNING: test-requirements.xmind 未生成: {exc}")
         mark_step(self.config, step, requirement_path)
         result.steps_completed.append("test_requirements")
 

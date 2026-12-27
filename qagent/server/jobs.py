@@ -44,6 +44,12 @@ ARTIFACT_NAMES = {
 }
 _SAFE_ID = re.compile(r"^[a-zA-Z0-9_-]{8,40}$")
 
+
+def locate_artifact(out_dir: Path, name: str) -> Path:
+    """产物定位：中间产物 .qagent/ 优先，顶层兜底（兼容历史布局与交付物）。"""
+    candidate = out_dir / ".qagent" / name
+    return candidate if candidate.is_file() else out_dir / name
+
 LOG_TAIL_LINES = 200    # 内存与 API 展示保留的日志条数
 LOG_FILE_TRIM_AT = 400  # logs.txt 超过该行数时裁剪回 LOG_TAIL_LINES
 
@@ -312,8 +318,7 @@ class JobStore:
         out = self.output_dir(job_id)
         found: dict[str, str] = {}
         for filename, key in ARTIFACT_NAMES.items():
-            path = out / filename
-            if path.is_file():
+            if locate_artifact(out, filename).is_file():
                 found[key] = filename
         self.update(job_id, lambda m: setattr(m, "artifacts", found))
         return found

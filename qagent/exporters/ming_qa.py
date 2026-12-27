@@ -24,7 +24,10 @@ class MingQaExporter:
         self._status = status
 
     def export(self, ctx: ExportContext) -> Path:
-        cases = [_to_ming_qa_case(case) for case in ctx.cases]
+        cases = [
+            _to_ming_qa_case(case, module=ctx.output_path.stem, status=self._status)
+            for case in ctx.cases
+        ]
         # oracle 汇总：每条用例的 expected 即其验证基准，去重保序
         oracles = list(dict.fromkeys(
             str(case.get("expected") or "") for case in ctx.cases if case.get("expected")
@@ -66,8 +69,13 @@ def _as_list(value: object) -> list:
     return [value]
 
 
-def _to_ming_qa_case(case: dict) -> dict:
-    """QAgent 用例（dict）→ ming-qa 单条用例结构。"""
+def _to_ming_qa_case(case: dict, module: str, status: str) -> dict:
+    """QAgent 用例（dict）→ ming-qa 单条用例结构。
+
+    单条字段满足 ming-qa validate-cases 的必填集：title/module/type/priority/
+    layer/automation/status/source；automation=candidate 时 expected 必须是
+    断言数组（与 businessAssertions 同源）。
+    """
     expected = str(case.get("expected") or "")
     preconditions = [str(item) for item in _as_list(case.get("preconditions"))]
     steps_text = [str(item) for item in _as_list(case.get("steps"))]
@@ -79,8 +87,13 @@ def _to_ming_qa_case(case: dict) -> dict:
     return {
         "id": str(case.get("id") or ""),
         "priority": str(case.get("priority") or ""),
-        "status": "new",
+        "status": status,
         "title": str(case.get("title") or ""),
+        "module": module,
+        # QAgent 用例是业务级、不预设实现层；分层由 ming-qa spec-task 阶段决定
+        "layer": "unknown",
+        "automation": "candidate",
+        "source": ["qagent export"],
         # QAgent 用例无角色维度，留空由下游结合产品语境补
         "businessActor": "",
         "operationPath": str(case.get("title") or ""),
@@ -95,6 +108,8 @@ def _to_ming_qa_case(case: dict) -> dict:
             for index, action in enumerate(steps_text, start=1)
         ],
         "businessAssertions": [expected] if expected else [],
+        # ming-qa 校验器要求 automation∈{automated,candidate} 的用例带断言数组
+        "expected": [expected] if expected else [],
         "risk": None,
         "coveredRisks": [],
         "openQuestions": [],

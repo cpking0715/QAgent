@@ -11,6 +11,16 @@ import yaml
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent
 
+# 中间产物目录：续跑种子/历史产物读取的兼容位置（交付物仍落输出目录顶层）
+INTERMEDIATE_DIR_NAME = ".qagent"
+# 属于中间产物（上游文档）的文件名；testcases/xlsx/xmind 等交付物不在此列
+INTERMEDIATE_ARTIFACTS = {
+    "test-requirements.md",
+    "test-plan.md",
+    "risk.md",
+    "coverage-matrix.md",
+}
+
 
 @dataclass
 class LLMConfig:
@@ -151,6 +161,15 @@ class QAgentConfig:
     @property
     def test_requirements_xmind_path(self) -> Path:
         return self.output_dir / "test-requirements.xmind"
+
+    @property
+    def test_plan_xmind_path(self) -> Path:
+        return self.output_dir / "test-plan.xmind"
+
+    def resolve_artifact(self, path: Path) -> Path:
+        """中间产物读取兼容历史顶层文件：.qagent/ 优先，顶层兜底。"""
+        candidate = self.output_dir / INTERMEDIATE_DIR_NAME / Path(path).name
+        return candidate if candidate.is_file() else Path(path)
 
     @property
     def pipeline_state_path(self) -> Path:
